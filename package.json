@@ -1,0 +1,44 @@
+{
+  "name": "aeromail",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "AeroMail — a complete, self-hostable, Gmail-style email platform on Cloudflare Workers.",
+  "scripts": {
+    "dev": "npm run build && wrangler dev --port 8787 --ip 127.0.0.1 --test-scheduled",
+    "preview": "wrangler dev --port 8787 --ip 127.0.0.1 --test-scheduled",
+    "dev:vite": "vite",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "deploy": "npm run build && wrangler deploy",
+    "db:migrate:local": "wrangler d1 migrations apply DB --local",
+    "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
+    "db:reset:local": "node scripts/reset-local.mjs",
+    "smoke": "node scripts/smoke.mjs"
+  },
+  "dependencies": {
+    "@tanstack/react-query": "^5.108.9",
+    "dompurify": "^3.5.2",
+    "hono": "^4.13.28",
+    "jose": "^6.3.1",
+    "lucide-react": "^1.96.0",
+    "postal-mime": "^4.3.0",
+    "qrcode": "^1.5.4",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router-dom": "^7.18.8",
+    "xss": "^1.0.17",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "@types/node": "^24.10.1",
+    "@types/qrcode": "^1.5.5",
+    "@types/react": "^19.2.7",
+    "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "^6.4.0",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.6",
+    "wrangler": "^4.177.0"
+  }
+}
