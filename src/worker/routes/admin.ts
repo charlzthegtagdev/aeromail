@@ -16,6 +16,7 @@ import type {
   AdminUserRow,
   AdminUsersResponse,
   AuditLogRow,
+  CloudflareDomainSetupResponse,
   DnsRecord,
   HealthComponent,
   OverviewMetric,
@@ -40,6 +41,8 @@ import {
   nowIso,
 } from '../lib/crypto';
 import { loadSettings, saveSettings } from '../lib/settings';
+import { deleteBlobs, storageHealthy } from '../lib/storage';
+import { getCloudflareAuth, getCloudflareIntegration, setupCloudflareDomain } from '../lib/cloudflare';
 import { domainOf, isValidDomain, isValidEmail, localPartOf } from '../../shared/text';
 
 // Local alias so we do not need to edit the shared contract file.
@@ -51,7 +54,7 @@ const ALL_ROLES: RoleId[] = [...ROLE_IDS];
 const ADMIN_ROLE_ORDER: RoleId[] = ['super_admin', 'admin', 'support_admin', 'domain_admin', 'read_only', 'user'];
 
 const SYSTEM_STATE_KEYS = ['queue_last_processed_at', 'cron_last_run'];
-const PROVIDER_NAMES = ['capture', 'resend', 'postmark', 'smtp_bridge'] as const;
+const PROVIDER_NAMES = ['cloudflare', 'capture'] as const;
 
 // ---------- Small general helpers ----------
 
@@ -206,46 +209,25 @@ async function targetInDomainScope(env: Bindings, scope: AdminScope, targetId: s
 
 // ---------- Provider status ----------
 
-function providerConfigured(env: Bindings, name: string): boolean {
-  switch (name) {
-    case 'capture':
-      return true;
-    case 'resend':
-      return Boolean(env.RESEND_API_KEY && env.EMAIL_FROM);
-    case 'postmark':
-      return Boolean(env.POSTMARK_SERVER_TOKEN && env.EMAIL_FROM);
-    case 'smtp_bridge':
-      return Boolean(env.SMTP_RELAY_URL && env.SMTP_RELAY_SECRET);
-    default:
-      return false;
-  }
+function providerConfigured(env: Bindings, name: string, cloudflareConnected = false): boolean {
+  if (name === 'cloudflare') return cloudflareConnected;
+  if (name === 'capture') return env.DEMO_MODE === 'true';
+  return false;
 }
 
-function buildProviders(env: Bindings): ProviderStatus[] {
+function buildProviders(env: Bindings, cloudflareConnected: boolean): ProviderStatus[] {
   return [
     {
-      name: 'capture',
-      configured: true,
-      detail: 'Local sandbox delivery. External mail is captured and recorded as delivered. Use only for demos and tests.',
+      name: 'cloudflare',
+      configured: cloudflareConnected,
+      detail: 'Cloudflare Email Service. Sends from domains onboarded with the API token saved under Admin → Cloudflare.',
       env_vars: [],
     },
     {
-      name: 'resend',
-      configured: providerConfigured(env, 'resend'),
-      detail: 'Resend HTTP API for transactional and outbound email. Requires a verified sending domain.',
-      env_vars: ['RESEND_API_KEY', 'EMAIL_FROM'],
-    },
-    {
-      name: 'postmark',
-      configured: providerConfigured(env, 'postmark'),
-      detail: 'Postmark HTTP API for transactional and outbound email. Requires an approved sender signature or domain.',
-      env_vars: ['POSTMARK_SERVER_TOKEN', 'EMAIL_FROM'],
-    },
-    {
-      name: 'smtp_bridge',
-      configured: providerConfigured(env, 'smtp_bridge'),
-      detail: 'Posts MIME messages over HTTPS to a self-hosted SMTP relay bridge. Use this for your own SMTP server.',
-      env_vars: ['SMTP_RELAY_URL', 'SMTP_RELAY_SECRET'],
+      name: 'capture',
+      configured: env.DEMO_MODE === 'true',
+      detail: 'Local sandbox delivery. External mail is captured and recorded as delivered. Use only for demos and tests.',
+      env_vars: [],
     },
   ];
 }
@@ -253,13 +235,13 @@ function buildProviders(env: Bindings): ProviderStatus[] {
 function selectedProviderName(env: Bindings, settings: SystemSettings): string {
   if (PROVIDER_NAMES.includes(settings.email_provider)) return settings.email_provider;
   const envProvider = env.EMAIL_PROVIDER || '';
-  return PROVIDER_NAMES.includes(envProvider as (typeof PROVIDER_NAMES)[number]) ? envProvider : 'capture';
+  return PROVIDER_NAMES.includes(envProvider as (typeof PROVIDER_NAMES)[number]) ? envProvider : 'cloudflare';
 }
 
-function adminSettingsPayload(env: Bindings, settings: SystemSettings): AdminSettingsResponse {
+function adminSettingsPayload(env: Bindings, settings: SystemSettings, cloudflareConnected: boolean): AdminSettingsResponse {
   return {
     settings,
-    providers: buildProviders(env),
+    providers: buildProviders(env, cloudflareConnected),
     runtime: {
       demo_mode: env.DEMO_MODE === 'true',
       mail_hostname: env.MAIL_HOSTNAME || settings.mx_host,
@@ -272,7 +254,6 @@ function adminSettingsPayload(env: Bindings, settings: SystemSettings): AdminSet
       queue_name: env.QUEUE_NAME || 'aeromail-email-jobs',
       bindings: {
         d1: Boolean(env.DB),
-        r2: Boolean(env.BUCKET),
         kv: Boolean(env.KV),
         durable_objects: Boolean(env.MAILBOX_ROOM),
         queues: Boolean(env.EMAIL_QUEUE),
@@ -361,7 +342,12 @@ async function getQueueStatus(env: Bindings, scope: AdminScope): Promise<QueueSt
 
 // ---------- Health checks ----------
 
-async function getHealth(env: Bindings, settings: SystemSettings, queueLastProcessed: string | null): Promise<HealthComponent[]> {
+async function getHealth(
+  env: Bindings,
+  settings: SystemSettings,
+  queueLastProcessed: string | null,
+  cloudflareConnected: boolean,
+): Promise<HealthComponent[]> {
   const components: HealthComponent[] = [];
 
   try {
@@ -373,12 +359,12 @@ async function getHealth(env: Bindings, settings: SystemSettings, queueLastProce
   }
 
   try {
-    if (!env.BUCKET) throw new Error('R2 binding missing');
-    await env.BUCKET.list({ limit: 1 });
-    components.push({ name: 'Object storage (R2)', status: 'operational', detail: 'Attachment bucket is reachable.' });
+    if (!env.DB) throw new Error('D1 binding missing');
+    await storageHealthy(env);
+    components.push({ name: 'Attachment storage (D1)', status: 'operational', detail: 'Attachments, avatars, and inbound mail are stored in D1. No R2 bucket is needed.' });
   } catch (err) {
-    console.error('health: R2 failed', err);
-    components.push({ name: 'Object storage (R2)', status: 'down', detail: 'Attachment bucket is not reachable.' });
+    console.error('health: D1 storage failed', err);
+    components.push({ name: 'Attachment storage (D1)', status: 'down', detail: 'D1 blob storage is not reachable.' });
   }
 
   try {
@@ -411,13 +397,13 @@ async function getHealth(env: Bindings, settings: SystemSettings, queueLastProce
   });
 
   const activeProvider = selectedProviderName(env, settings);
-  const configured = providerConfigured(env, activeProvider);
+  const configured = providerConfigured(env, activeProvider, cloudflareConnected);
   const providerDetail =
     activeProvider === 'capture'
       ? 'Active transport: capture sandbox. External mail is recorded locally, not delivered to the internet.'
       : configured
-        ? `Active transport: ${activeProvider}. Provider credentials are configured.`
-        : `Active transport: ${activeProvider}, but its credentials are not configured. External delivery will fail.`;
+        ? 'Active transport: Cloudflare Email Service. The API token is connected.'
+        : 'Active transport: Cloudflare Email Service, but no API token is connected. Open Admin → Cloudflare to connect one.';
   components.push({
     name: 'Email transport',
     status: configured ? (activeProvider === 'capture' && env.DEMO_MODE !== 'true' ? 'degraded' : 'operational') : 'degraded',
@@ -448,6 +434,7 @@ adminRoutes.get('/overview', async (c) => {
   const now = nowIso();
 
   const settings = await loadSettings(env);
+  const cloudflareConnected = Boolean(await getCloudflareIntegration(env));
   const scopedIds = scope.domainIds || [];
 
   const [usersRow, logRows, attachRow, deliveryRows, spamRow, domainRow, rateRow, queue, recentRows] = await Promise.all([
@@ -550,7 +537,7 @@ adminRoutes.get('/overview', async (c) => {
     rate_limit_hits_24h: num(rateRow?.n),
   };
 
-  const health = await getHealth(env, settings, queueLast);
+  const health = await getHealth(env, settings, queueLast, cloudflareConnected);
 
   const body: AdminOverviewResponse = {
     metrics,
@@ -792,8 +779,8 @@ const createUserSchema = z.object({
   email: z.string().trim().min(3).max(254),
   password: z.string().max(200).optional(),
   role_id: roleIdSchema.default('user'),
-  storage_quota_mb: z.coerce.number().int().min(64).max(1048576).optional(),
-  daily_send_limit: z.coerce.number().int().min(1).max(100000).optional(),
+  storage_quota_mb: z.coerce.number().int().min(0).max(1048576).optional(),
+  daily_send_limit: z.coerce.number().int().min(0).max(100000).optional(),
   domain_ids: z.array(z.string().min(1).max(100)).max(100).optional(),
 });
 
@@ -844,8 +831,9 @@ adminRoutes.post('/users', async (c) => {
   const now = nowIso();
   const userId = newId('usr');
   const mailboxId = newId('mbx');
-  const quota = body.storage_quota_mb ?? Math.min(1048576, Math.max(64, num(settings.default_storage_quota_mb) || 5120));
-  const sendLimit = body.daily_send_limit ?? Math.min(100000, Math.max(1, num(settings.default_daily_send_limit) || 200));
+  // 0 means unlimited for both storage and daily sending.
+  const quota = body.storage_quota_mb ?? Math.min(1048576, Math.max(0, Number(settings.default_storage_quota_mb) || 0));
+  const sendLimit = body.daily_send_limit ?? Math.min(100000, Math.max(0, Number(settings.default_daily_send_limit) || 0));
 
   let assigned: string[] = [];
   if (body.role_id === 'domain_admin' && globalActor) {
@@ -889,8 +877,8 @@ const updateUserSchema = z.object({
   display_name: z.string().trim().min(1).max(80).optional(),
   role_id: roleIdSchema.optional(),
   status: z.enum(['active', 'suspended']).optional(),
-  storage_quota_mb: z.coerce.number().int().min(64).max(1048576).optional(),
-  daily_send_limit: z.coerce.number().int().min(1).max(100000).optional(),
+  storage_quota_mb: z.coerce.number().int().min(0).max(1048576).optional(),
+  daily_send_limit: z.coerce.number().int().min(0).max(100000).optional(),
   domain_id: z.string().min(1).max(100).optional(),
   assigned_domain_ids: z.array(z.string().min(1).max(100)).max(100).optional(),
 });
@@ -1150,19 +1138,17 @@ adminRoutes.delete('/users/:id', async (c) => {
   }
 
   const keyRows = await env.DB.prepare(
-    `SELECT DISTINCT r2_key FROM attachments WHERE uploader_id = ? OR email_id IN (SELECT id FROM emails WHERE user_id = ?)`,
+    `SELECT DISTINCT storage_key FROM attachments WHERE uploader_id = ? OR email_id IN (SELECT id FROM emails WHERE user_id = ?)`,
   )
     .bind(target.id, target.id)
-    .all<{ r2_key: string }>();
-  const keys = new Set<string>(keyRows.results.map((r) => r.r2_key));
+    .all<{ storage_key: string }>();
+  const keys = new Set<string>(keyRows.results.map((r) => r.storage_key));
   if (target.avatar_key) keys.add(target.avatar_key);
   const keyList = [...keys].filter(Boolean);
-  for (let i = 0; i < keyList.length; i += 500) {
-    try {
-      await env.BUCKET.delete(keyList.slice(i, i + 500));
-    } catch (err) {
-      console.error('admin user delete: R2 cleanup failed', err);
-    }
+  try {
+    await deleteBlobs(env, keyList);
+  } catch (err) {
+    console.error('admin user delete: storage cleanup failed', err);
   }
 
   await env.DB.prepare(`DELETE FROM users WHERE id = ?`).bind(target.id).run();
@@ -1200,6 +1186,14 @@ interface DomainDbRow {
   verified_at: string | null;
   last_checked_at: string | null;
   dns_checks: string;
+  cf_zone_id: string | null;
+  cf_account_id: string | null;
+  cf_routing_enabled: number;
+  cf_catch_all_worker: number;
+  cf_sending_enabled: number;
+  cf_return_path: string | null;
+  cf_last_setup_at: string | null;
+  cf_last_error: string | null;
   created_at: string;
   updated_at: string;
   mailbox_count: number;
@@ -1215,7 +1209,9 @@ type DnsCheckMap = Record<string, DnsCheckState>;
 
 const DOMAIN_SELECT = `SELECT d.id, d.name, d.status, d.is_primary, d.catch_all, d.catch_all_target, d.dkim_selector,
     d.dkim_public_key, d.dkim_private_key, d.spf_include, d.mx_host, d.dmarc_policy, d.sending_policy, d.daily_send_limit,
-    d.verified_at, d.last_checked_at, d.dns_checks, d.created_at, d.updated_at,
+    d.verified_at, d.last_checked_at, d.dns_checks, d.cf_zone_id, d.cf_account_id, d.cf_routing_enabled,
+    d.cf_catch_all_worker, d.cf_sending_enabled, d.cf_return_path, d.cf_last_setup_at, d.cf_last_error,
+    d.created_at, d.updated_at,
     (SELECT COUNT(*) FROM mailboxes m WHERE m.domain_id = d.id) AS mailbox_count
   FROM domains d`;
 
@@ -1237,55 +1233,92 @@ function normalizeDnsChecks(raw: string | null | undefined): DnsCheckMap {
   return out;
 }
 
-function mapDomainRow(row: DomainDbRow, settings: SystemSettings): AdminDomainRow {
+export function mapDomainRow(row: DomainDbRow, settings: SystemSettings): AdminDomainRow {
   const mxHost = row.mx_host || settings.mx_host;
   const spfInclude = row.spf_include || settings.spf_include;
   const checks = normalizeDnsChecks(row.dns_checks);
   const selector = row.dkim_selector || 'mail';
+  const isCloudflare = Boolean(row.cf_zone_id);
   const statusOf = (key: string): 'pass' | 'fail' | 'pending' => checks[key]?.status || 'pending';
-  const records: DnsRecord[] = [
-    {
-      key: 'mx',
-      type: 'MX',
-      host: '@',
-      name: row.name,
-      value: `10 ${mxHost}`,
-      priority: 10,
-      ttl: 'Auto',
-      status: statusOf('mx'),
-      ...(checks.mx?.found ? { found: checks.mx.found } : {}),
-    },
-    {
-      key: 'spf',
-      type: 'TXT',
-      host: '@',
-      name: row.name,
-      value: `v=spf1 include:${spfInclude} ~all`,
-      ttl: 'Auto',
-      status: statusOf('spf'),
-      ...(checks.spf?.found ? { found: checks.spf.found } : {}),
-    },
-    {
-      key: 'dkim',
-      type: 'TXT',
-      host: `${selector}._domainkey`,
-      name: `${selector}._domainkey.${row.name}`,
-      value: `v=DKIM1; k=rsa; p=${row.dkim_public_key || ''}`,
-      ttl: 'Auto',
-      status: statusOf('dkim'),
-      ...(checks.dkim?.found ? { found: checks.dkim.found } : {}),
-    },
-    {
-      key: 'dmarc',
-      type: 'TXT',
-      host: '_dmarc',
-      name: `_dmarc.${row.name}`,
-      value: `v=DMARC1; p=${row.dmarc_policy}; rua=mailto:dmarc@${row.name}; pct=100`,
-      ttl: 'Auto',
-      status: statusOf('dmarc'),
-      ...(checks.dmarc?.found ? { found: checks.dmarc.found } : {}),
-    },
-  ];
+  const dmarcRecord: DnsRecord = {
+    key: 'dmarc',
+    type: 'TXT',
+    host: '_dmarc',
+    name: `_dmarc.${row.name}`,
+    value: `v=DMARC1; p=${row.dmarc_policy}; rua=mailto:dmarc@${row.name}; pct=100`,
+    ttl: 'Auto',
+    status: statusOf('dmarc'),
+    ...(checks.dmarc?.found ? { found: checks.dmarc.found } : {}),
+  };
+  const records: DnsRecord[] = isCloudflare
+    ? [
+        {
+          key: 'mx',
+          type: 'MX',
+          host: '@',
+          name: row.name,
+          value: 'route1.mx.cloudflare.net; route2.mx.cloudflare.net; route3.mx.cloudflare.net',
+          priority: 10,
+          ttl: 'Auto',
+          status: statusOf('mx'),
+          ...(checks.mx?.found ? { found: checks.mx.found } : {}),
+        },
+        {
+          key: 'spf',
+          type: 'TXT',
+          host: '@',
+          name: row.name,
+          value: 'v=spf1 include:_spf.mx.cloudflare.net ~all',
+          ttl: 'Auto',
+          status: statusOf('spf'),
+          ...(checks.spf?.found ? { found: checks.spf.found } : {}),
+        },
+        {
+          key: 'dkim',
+          type: 'TXT',
+          host: 'cf-bounce._domainkey',
+          name: `cf-bounce._domainkey.${row.name}`,
+          value: 'Managed by Cloudflare Email Sending',
+          ttl: 'Auto',
+          status: statusOf('dkim'),
+          ...(checks.dkim?.found ? { found: checks.dkim.found } : {}),
+        },
+        dmarcRecord,
+      ]
+    : [
+        {
+          key: 'mx',
+          type: 'MX',
+          host: '@',
+          name: row.name,
+          value: `10 ${mxHost}`,
+          priority: 10,
+          ttl: 'Auto',
+          status: statusOf('mx'),
+          ...(checks.mx?.found ? { found: checks.mx.found } : {}),
+        },
+        {
+          key: 'spf',
+          type: 'TXT',
+          host: '@',
+          name: row.name,
+          value: `v=spf1 include:${spfInclude} ~all`,
+          ttl: 'Auto',
+          status: statusOf('spf'),
+          ...(checks.spf?.found ? { found: checks.spf.found } : {}),
+        },
+        {
+          key: 'dkim',
+          type: 'TXT',
+          host: `${selector}._domainkey`,
+          name: `${selector}._domainkey.${row.name}`,
+          value: `v=DKIM1; k=rsa; p=${row.dkim_public_key || ''}`,
+          ttl: 'Auto',
+          status: statusOf('dkim'),
+          ...(checks.dkim?.found ? { found: checks.dkim.found } : {}),
+        },
+        dmarcRecord,
+      ];
   return {
     id: row.id,
     name: row.name,
@@ -1306,6 +1339,18 @@ function mapDomainRow(row: DomainDbRow, settings: SystemSettings): AdminDomainRo
     dkim_public_key: row.dkim_public_key,
     dns_checks: checks,
     dns_records: records,
+    cloudflare: isCloudflare
+      ? {
+          zone_id: row.cf_zone_id,
+          account_id: row.cf_account_id,
+          routing_enabled: Boolean(row.cf_routing_enabled),
+          catch_all_worker: Boolean(row.cf_catch_all_worker),
+          sending_enabled: Boolean(row.cf_sending_enabled),
+          return_path: row.cf_return_path,
+          last_setup_at: row.cf_last_setup_at,
+          last_error: row.cf_last_error,
+        }
+      : null,
   };
 }
 
@@ -1329,7 +1374,7 @@ async function generateDkimKeys(env: Bindings): Promise<{ publicKey: string | nu
   }
 }
 
-async function loadDomainRow(env: Bindings, id: string): Promise<DomainDbRow | null> {
+export async function loadDomainRow(env: Bindings, id: string): Promise<DomainDbRow | null> {
   return env.DB.prepare(`${DOMAIN_SELECT} WHERE d.id = ?`).bind(id).first<DomainDbRow>();
 }
 
@@ -1375,13 +1420,44 @@ adminRoutes.post('/domains', async (c) => {
   if (existing) fail(409, 'That domain is already configured.', 'domain_exists');
 
   const settings = await loadSettings(env);
+
+  // Cloudflare is the default path: the connected API token sets up MX, SPF,
+  // DMARC, Email Routing (catch-all to this Worker), and Email Sending.
+  const cfAuth = await getCloudflareAuth(env);
+  if (cfAuth) {
+    const setup = await setupCloudflareDomain(env, { name, actor: { id: scope.user.id, email: scope.user.email } });
+    await writeAudit(env, {
+      actorUserId: scope.user.id,
+      actorEmail: scope.user.email,
+      action: 'admin.domain.cloudflare_setup',
+      targetType: 'domain',
+      targetId: setup.domainId,
+      metadata: { name, zone_id: setup.zone.id, steps: setup.result.steps.map((s) => ({ key: s.key, ok: s.ok })) },
+      ip: scope.ip,
+    });
+    const row = await loadDomainRow(env, setup.domainId);
+    if (!row) fail(500, 'Domain could not be loaded after setup.', 'internal_error');
+    const payload: CloudflareDomainSetupResponse = {
+      domain: mapDomainRow(row, settings),
+      created: setup.created,
+      steps: setup.result.steps,
+      verified: setup.result.verified,
+      worker_name: setup.result.workerName,
+    };
+    return c.json(payload, 201);
+  }
+  if (env.DEMO_MODE !== 'true') {
+    fail(400, 'Connect your Cloudflare API token first. Open Admin → Cloudflare to add it.', 'cloudflare_not_connected');
+  }
+
+  // Demo-mode fallback without a Cloudflare token: manual DNS records.
   const { publicKey, encryptedPrivateKey } = await generateDkimKeys(env);
   const now = nowIso();
   const id = newId('dom');
   await env.DB.prepare(
     `INSERT INTO domains (id, name, status, is_primary, catch_all, catch_all_target, dkim_selector, dkim_public_key,
        dkim_private_key, spf_include, mx_host, dmarc_policy, sending_policy, daily_send_limit, dns_checks, created_at, updated_at)
-     VALUES (?, ?, 'pending', 0, 0, NULL, 'mail', ?, ?, ?, ?, 'quarantine', 'allow', 5000, '{}', ?, ?)`,
+     VALUES (?, ?, 'pending', 0, 0, NULL, 'mail', ?, ?, ?, ?, 'quarantine', 'allow', 0, '{}', ?, ?)`,
   )
     .bind(id, name, publicKey, encryptedPrivateKey, settings.spf_include, settings.mx_host, now, now)
     .run();
@@ -1396,7 +1472,7 @@ adminRoutes.post('/domains', async (c) => {
   });
   const row = await loadDomainRow(env, id);
   if (!row) fail(500, 'Domain could not be loaded after creation.', 'internal_error');
-  return c.json({ domain: mapDomainRow(row, settings) }, 201);
+  return c.json({ domain: mapDomainRow(row, settings), steps: [], verified: false, worker_name: '' }, 201);
 });
 
 const updateDomainSchema = z.object({
@@ -1550,16 +1626,25 @@ adminRoutes.post('/domains/:id/verify', async (c) => {
   const selector = domain.dkim_selector || 'mail';
   const publicKey = domain.dkim_public_key || '';
   const dmarcPolicy = domain.dmarc_policy;
+  const cfManaged = Boolean(domain.cf_zone_id);
   const simulated = simulate && env.DEMO_MODE === 'true';
   let checks: DnsCheckMap;
 
   if (simulated) {
     checks = {
-      mx: { status: 'pass', found: `10 ${mxHost}`, detail: 'Simulated in demo mode.' },
-      spf: { status: 'pass', found: `v=spf1 include:${spfInclude} ~all`, detail: 'Simulated in demo mode.' },
+      mx: {
+        status: 'pass',
+        found: cfManaged ? 'route1.mx.cloudflare.net; route2.mx.cloudflare.net; route3.mx.cloudflare.net' : `10 ${mxHost}`,
+        detail: 'Simulated in demo mode.',
+      },
+      spf: {
+        status: 'pass',
+        found: cfManaged ? 'v=spf1 include:_spf.mx.cloudflare.net ~all' : `v=spf1 include:${spfInclude} ~all`,
+        detail: 'Simulated in demo mode.',
+      },
       dkim: {
         status: 'pass',
-        found: `v=DKIM1; k=rsa; p=${publicKey.slice(0, 48)}${publicKey ? '…' : ''}`,
+        found: cfManaged ? 'v=DKIM1; k=rsa; p=… (Cloudflare Email Sending)' : `v=DKIM1; k=rsa; p=${publicKey.slice(0, 48)}${publicKey ? '…' : ''}`,
         detail: 'Simulated in demo mode.',
       },
       dmarc: {
@@ -1569,53 +1654,87 @@ adminRoutes.post('/domains/:id/verify', async (c) => {
       },
     };
   } else {
-    const [mxRes, spfRes, dkimRes, dmarcRes] = await Promise.all([
+    const [mxRes, spfRes, dkimRes, dmarcRes, cfDkimRes] = await Promise.all([
       dohLookup(domain.name, 'MX'),
       dohLookup(domain.name, 'TXT'),
       dohLookup(`${selector}._domainkey.${domain.name}`, 'TXT'),
       dohLookup(`_dmarc.${domain.name}`, 'TXT'),
+      cfManaged ? dohLookup(`cf-bounce._domainkey.${domain.name}`, 'TXT') : Promise.resolve({ data: [] as string[], error: undefined as string | undefined }),
     ]);
 
     const mxFound = mxRes.data.join('; ').slice(0, 300);
     const mxTarget = mxHost.toLowerCase().replace(/\.$/, '');
-    const mxPass = Boolean(mxTarget) && mxRes.data.some((record) =>
+    const mxPass = mxRes.data.some((record) =>
       record
         .toLowerCase()
         .split(/\s+/)
-        .some((part) => part.replace(/\.$/, '') === mxTarget),
+        .some((part) => {
+          const host = part.replace(/\.$/, '');
+          return (cfManaged && host.endsWith('.mx.cloudflare.net')) || (!cfManaged && Boolean(mxTarget) && host === mxTarget);
+        }),
     );
     const mxCheck: DnsCheckState = {
       status: mxPass ? 'pass' : 'fail',
       found: mxFound || mxRes.error || '',
-      ...(mxPass ? {} : { detail: mxRes.error || `Expected an MX record pointing to ${mxHost}.` }),
+      ...(mxPass
+        ? {}
+        : {
+            detail:
+              mxRes.error ||
+              (cfManaged
+                ? 'Expected Cloudflare Email Routing MX records (route1.mx.cloudflare.net, route2.mx.cloudflare.net, route3.mx.cloudflare.net).'
+                : `Expected an MX record pointing to ${mxHost}.`),
+          }),
     };
 
     const spfRecords = spfRes.data.map(cleanTxtValue);
     const spfFound = spfRecords.join('; ').slice(0, 300);
+    const spfNeedle = cfManaged ? '_spf.mx.cloudflare.net' : spfInclude.toLowerCase();
     const spfPass = spfRecords.some((record) => {
       const lower = record.toLowerCase();
-      return lower.startsWith('v=spf1') && (!spfInclude || lower.includes(spfInclude.toLowerCase()));
+      return lower.startsWith('v=spf1') && (!spfNeedle || lower.includes(spfNeedle));
     });
     const spfCheck: DnsCheckState = {
       status: spfPass ? 'pass' : 'fail',
       found: spfFound || spfRes.error || '',
-      ...(spfPass ? {} : { detail: spfRes.error || `Expected a TXT record starting with v=spf1 and including ${spfInclude}.` }),
+      ...(spfPass
+        ? {}
+        : {
+            detail:
+              spfRes.error ||
+              (cfManaged
+                ? 'Expected a TXT record starting with v=spf1 and including _spf.mx.cloudflare.net.'
+                : `Expected a TXT record starting with v=spf1 and including ${spfInclude}.`),
+          }),
     };
 
+    const cfDkimRecords = cfDkimRes.data.map(cleanTxtValue);
     const dkimRecords = dkimRes.data.map(cleanTxtValue);
-    const dkimFound = dkimRecords.join('; ').slice(0, 300);
-    const dkimPass = Boolean(publicKey) && dkimRecords.some((record) => {
-      const lower = record.toLowerCase();
-      if (!lower.startsWith('v=dkim1')) return false;
-      const pk = publicKey.toLowerCase();
-      return lower.includes(`p=${pk}`) || lower.includes(`p=${pk.slice(0, 80)}`);
-    });
+    const useCfDkim = cfManaged;
+    const dkimFound = (useCfDkim ? cfDkimRecords : dkimRecords).join('; ').slice(0, 300);
+    const dkimPass = useCfDkim
+      ? cfDkimRecords.some((record) => record.toLowerCase().startsWith('v=dkim1'))
+      : Boolean(publicKey) &&
+        dkimRecords.some((record) => {
+          const lower = record.toLowerCase();
+          if (!lower.startsWith('v=dkim1')) return false;
+          const pk = publicKey.toLowerCase();
+          return lower.includes(`p=${pk}`) || lower.includes(`p=${pk.slice(0, 80)}`);
+        });
     const dkimCheck: DnsCheckState = {
       status: dkimPass ? 'pass' : 'fail',
-      found: dkimFound || dkimRes.error || '',
+      found: dkimFound || (useCfDkim ? cfDkimRes.error : dkimRes.error) || '',
       ...(dkimPass
         ? {}
-        : { detail: dkimRes.error || (publicKey ? `Expected a TXT record at ${selector}._domainkey.${domain.name} with the generated public key.` : 'No DKIM key exists for this domain. Rotate DKIM first.') }),
+        : {
+            detail:
+              (useCfDkim ? cfDkimRes.error : dkimRes.error) ||
+              (useCfDkim
+                ? `Expected a Cloudflare Email Sending DKIM record at cf-bounce._domainkey.${domain.name}.`
+                : publicKey
+                  ? `Expected a TXT record at ${selector}._domainkey.${domain.name} with the generated public key.`
+                  : 'No DKIM key exists for this domain. Rotate DKIM first.'),
+          }),
     };
 
     const dmarcRecords = dmarcRes.data.map(cleanTxtValue);
@@ -1623,18 +1742,31 @@ adminRoutes.post('/domains/:id/verify', async (c) => {
     const dmarcPass = dmarcRecords.some((record) => {
       const lower = record.toLowerCase();
       if (!lower.startsWith('v=dmarc1')) return false;
+      if (cfManaged) return true; // Cloudflare setup leaves an existing DMARC record unchanged.
       return new RegExp(`(?:^|;)\\s*p\\s*=\\s*${dmarcPolicy}(?:\\s|;|$)`).test(lower);
     });
     const dmarcCheck: DnsCheckState = {
       status: dmarcPass ? 'pass' : 'fail',
       found: dmarcFound || dmarcRes.error || '',
-      ...(dmarcPass ? {} : { detail: dmarcRes.error || `Expected a TXT record at _dmarc.${domain.name} with v=DMARC1 and p=${dmarcPolicy}.` }),
+      ...(dmarcPass
+        ? {}
+        : {
+            detail:
+              dmarcRes.error ||
+              (cfManaged
+                ? `Expected a DMARC TXT record at _dmarc.${domain.name}.`
+                : `Expected a TXT record at _dmarc.${domain.name} with v=DMARC1 and p=${dmarcPolicy}.`),
+          }),
     };
 
     checks = { mx: mxCheck, spf: spfCheck, dkim: dkimCheck, dmarc: dmarcCheck };
   }
 
-  const allPass = checks.mx?.status === 'pass' && checks.spf?.status === 'pass' && checks.dkim?.status === 'pass' && checks.dmarc?.status === 'pass';
+  // For Cloudflare-managed domains, MX + SPF mean inbound routing works. DKIM and
+  // DMARC stay visible as checks without blocking mailbox creation.
+  const allPass = cfManaged
+    ? checks.mx?.status === 'pass' && checks.spf?.status === 'pass'
+    : checks.mx?.status === 'pass' && checks.spf?.status === 'pass' && checks.dkim?.status === 'pass' && checks.dmarc?.status === 'pass';
   const now = nowIso();
   const nextStatus = domain.status === 'disabled' ? 'disabled' : allPass ? 'verified' : 'pending';
   const nextVerifiedAt = allPass ? now : null;
@@ -1664,6 +1796,9 @@ adminRoutes.post('/domains/:id/dkim/rotate', async (c) => {
   const domain = await loadDomainRow(env, id);
   if (!domain) fail(404, 'Domain not found.', 'not_found');
   assertDomainInScope(scope, domain.id);
+  if (domain.cf_zone_id) {
+    fail(400, 'This domain uses Cloudflare Email Sending DKIM. Cloudflare manages and rotates the DKIM key for you.', 'cloudflare_dkim_managed');
+  }
   const { publicKey, encryptedPrivateKey } = await generateDkimKeys(env);
   if (!publicKey) fail(500, 'DKIM key generation failed. Try again.', 'dkim_failed');
   const checks = normalizeDnsChecks(domain.dns_checks);
@@ -2374,7 +2509,8 @@ adminRoutes.get('/settings', async (c) => {
   const scope = await requireAdmin(c, 'settings.view');
   void scope;
   const settings = await loadSettings(c.env, true);
-  return c.json(adminSettingsPayload(c.env, settings));
+  const cloudflareConnected = Boolean(await getCloudflareIntegration(c.env));
+  return c.json(adminSettingsPayload(c.env, settings, cloudflareConnected));
 });
 
 adminRoutes.patch('/settings', async (c) => {
@@ -2406,7 +2542,8 @@ adminRoutes.patch('/settings', async (c) => {
     metadata: { changed_keys: changedKeys },
     ip: scope.ip,
   });
-  return c.json(adminSettingsPayload(env, saved));
+  const cloudflareConnected = Boolean(await getCloudflareIntegration(env));
+  return c.json(adminSettingsPayload(env, saved, cloudflareConnected));
 });
 
 export default adminRoutes;

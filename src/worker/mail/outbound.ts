@@ -12,12 +12,13 @@ import { newId, nowIso } from '../lib/crypto';
 import { HttpError, fail } from '../lib/http';
 import { loadSettings } from '../lib/settings';
 import { sanitizeRichHtml, normalizeInlineImagesForSend } from '../lib/sanitize';
+import { getBlob } from '../lib/storage';
 import { notifyUser } from '../durable/MailboxRoom';
 import { deliverLocalCopy } from './deliver';
 import {
   MAX_DELIVERY_ATTEMPTS,
   addNotification,
-  cleanupUnreferencedR2Keys,
+  cleanupUnreferencedStorageKeys,
   createThread,
   generateMessageId,
   getAttachmentMetaForEmail,
@@ -355,15 +356,15 @@ export async function createOutboundMessage(env: Bindings, input: CreateOutbound
   let chosenAttachments: AttachmentMeta[] = [];
   if (desiredIds.length > 0) {
     const rows = await env.DB.prepare(
-      `SELECT id, r2_key, filename, content_type, size_bytes, is_inline, content_id, scan_status
+      `SELECT id, storage_key, filename, content_type, size_bytes, is_inline, content_id, scan_status
        FROM attachments WHERE uploader_id = ? AND email_id IS NULL AND id IN (${desiredIds.map(() => '?').join(', ')})
        ORDER BY created_at ASC`,
     )
       .bind(input.userId, ...desiredIds)
-      .all<{ id: string; r2_key: string; filename: string; content_type: string; size_bytes: number; is_inline: number; content_id: string | null; scan_status: string }>();
+      .all<{ id: string; storage_key: string; filename: string; content_type: string; size_bytes: number; is_inline: number; content_id: string | null; scan_status: string }>();
     chosenAttachments = rows.results.map((r) => ({
       id: r.id,
-      r2_key: r.r2_key,
+      storage_key: r.storage_key,
       filename: r.filename,
       content_type: r.content_type,
       size_bytes: Number(r.size_bytes || 0),
@@ -500,14 +501,14 @@ export async function createOutboundMessage(env: Bindings, input: CreateOutbound
   }
   for (const extra of extraAttachments) {
     await env.DB.prepare(
-      `INSERT INTO attachments (id, email_id, uploader_id, r2_key, filename, content_type, size_bytes, is_inline, content_id, scan_status, created_at)
+      `INSERT INTO attachments (id, email_id, uploader_id, storage_key, filename, content_type, size_bytes, is_inline, content_id, scan_status, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
       .bind(
         newId('att'),
         emailId,
         input.userId,
-        extra.r2_key,
+        extra.storage_key,
         extra.filename,
         extra.content_type,
         extra.size_bytes,
@@ -754,14 +755,14 @@ export async function processOutboundDelivery(env: Bindings, deliveryId: string)
   }
 
   const attachmentRows = await env.DB.prepare(
-    `SELECT filename, content_type, is_inline, content_id, r2_key FROM attachments WHERE email_id = ? ORDER BY is_inline ASC, created_at ASC`,
+    `SELECT filename, content_type, is_inline, content_id, storage_key FROM attachments WHERE email_id = ? ORDER BY is_inline ASC, created_at ASC`,
   )
     .bind(delivery.email_id)
-    .all<{ filename: string; content_type: string; is_inline: number; content_id: string | null; r2_key: string }>();
+    .all<{ filename: string; content_type: string; is_inline: number; content_id: string | null; storage_key: string }>();
 
   const loadedAttachments: { filename: string; content_type: string; is_inline: number; content_id: string | null; body: Uint8Array }[] = [];
   for (const row of attachmentRows.results) {
-    const obj = await env.BUCKET.get(row.r2_key);
+    const obj = await getBlob(env, row.storage_key);
     if (!obj) {
       for (const sib of eligible) {
         await env.DB.prepare(
@@ -784,7 +785,7 @@ export async function processOutboundDelivery(env: Bindings, deliveryId: string)
       content_type: row.content_type,
       is_inline: row.is_inline,
       content_id: row.content_id,
-      body: new Uint8Array(await obj.arrayBuffer()),
+      body: obj.data,
     });
   }
 
@@ -1064,14 +1065,14 @@ export async function runCron(env: Bindings): Promise<void> {
   try {
     const cutoff = new Date(Date.now() - 24 * 3600_000).toISOString();
     const orphans = await env.DB.prepare(
-      `SELECT id, r2_key FROM attachments WHERE email_id IS NULL AND created_at < ? ORDER BY created_at ASC LIMIT 100`,
+      `SELECT id, storage_key FROM attachments WHERE email_id IS NULL AND created_at < ? ORDER BY created_at ASC LIMIT 100`,
     )
       .bind(cutoff)
-      .all<{ id: string; r2_key: string }>();
+      .all<{ id: string; storage_key: string }>();
     for (const row of orphans.results) {
       await env.DB.prepare(`DELETE FROM attachments WHERE id = ? AND email_id IS NULL`).bind(row.id).run();
     }
-    await cleanupUnreferencedR2Keys(env, orphans.results.map((r) => r.r2_key));
+    await cleanupUnreferencedStorageKeys(env, orphans.results.map((r) => r.storage_key));
   } catch (err) {
     console.warn('orphan attachment cleanup failed', err);
   }

@@ -19,6 +19,7 @@ import {
 import { newId, nowIso } from '../lib/crypto';
 import { safeJsonParse } from '../lib/http';
 import { sanitizeRichHtml } from '../lib/sanitize';
+import { deleteBlobs } from '../lib/storage';
 
 export const MAX_DELIVERY_ATTEMPTS = 3;
 export const OWNER_SORT_DATE_SQL = `COALESCE(sent_at, received_at, scheduled_at, updated_at, created_at)`;
@@ -53,7 +54,7 @@ export interface IncomingMessage {
 
 export interface AttachmentMeta {
   id?: string;
-  r2_key: string;
+  storage_key: string;
   filename: string;
   content_type: string;
   size_bytes: number;
@@ -454,13 +455,13 @@ export async function refreshThread(env: Bindings, threadId: string, preferSubje
 
 export async function getAttachmentMetaForEmail(env: Bindings, emailId: string): Promise<AttachmentMeta[]> {
   const rows = await env.DB.prepare(
-    `SELECT id, r2_key, filename, content_type, size_bytes, is_inline, content_id, scan_status FROM attachments WHERE email_id = ? ORDER BY is_inline ASC, created_at ASC`,
+    `SELECT id, storage_key, filename, content_type, size_bytes, is_inline, content_id, scan_status FROM attachments WHERE email_id = ? ORDER BY is_inline ASC, created_at ASC`,
   )
     .bind(emailId)
-    .all<{ id: string; r2_key: string; filename: string; content_type: string; size_bytes: number; is_inline: number; content_id: string | null; scan_status: string }>();
+    .all<{ id: string; storage_key: string; filename: string; content_type: string; size_bytes: number; is_inline: number; content_id: string | null; scan_status: string }>();
   return rows.results.map((r) => ({
     id: r.id,
-    r2_key: r.r2_key,
+    storage_key: r.storage_key,
     filename: r.filename,
     content_type: r.content_type,
     size_bytes: Number(r.size_bytes || 0),
@@ -492,44 +493,52 @@ export function toAttachmentInfo(row: {
   };
 }
 
-export async function collectR2KeysForEmails(env: Bindings, emailIds: string[]): Promise<string[]> {
+export async function collectStorageKeysForEmails(env: Bindings, emailIds: string[]): Promise<string[]> {
   if (emailIds.length === 0) return [];
   const keys = new Set<string>();
   for (let i = 0; i < emailIds.length; i += 50) {
     const chunk = emailIds.slice(i, i + 50);
     const rows = await env.DB.prepare(
-      `SELECT DISTINCT r2_key FROM attachments WHERE email_id IN (${chunk.map(() => '?').join(', ')})`,
+      `SELECT DISTINCT storage_key FROM attachments WHERE email_id IN (${chunk.map(() => '?').join(', ')})`,
     )
       .bind(...chunk)
-      .all<{ r2_key: string }>();
-    for (const row of rows.results) keys.add(row.r2_key);
+      .all<{ storage_key: string }>();
+    for (const row of rows.results) keys.add(row.storage_key);
   }
   return [...keys];
 }
 
-export async function cleanupUnreferencedR2Keys(env: Bindings, keys: string[]): Promise<void> {
+export async function cleanupUnreferencedStorageKeys(env: Bindings, keys: string[]): Promise<void> {
   const unique = [...new Set(keys.filter(Boolean))];
+  const orphaned: string[] = [];
   for (const key of unique) {
     try {
-      const row = await env.DB.prepare(`SELECT COUNT(*) AS n FROM attachments WHERE r2_key = ?`).bind(key).first<{ n: number }>();
-      if (Number(row?.n || 0) === 0) await env.BUCKET.delete(key);
+      const row = await env.DB.prepare(`SELECT COUNT(*) AS n FROM attachments WHERE storage_key = ?`).bind(key).first<{ n: number }>();
+      if (Number(row?.n || 0) === 0) orphaned.push(key);
     } catch (err) {
-      console.warn('R2 cleanup failed for key', key, err);
+      console.warn('storage cleanup check failed for key', key, err);
+    }
+  }
+  if (orphaned.length > 0) {
+    try {
+      await deleteBlobs(env, orphaned);
+    } catch (err) {
+      console.warn('storage cleanup failed', err);
     }
   }
 }
 
-/** Deletes email rows permanently and removes R2 objects that are no longer referenced. */
+/** Deletes email rows permanently and removes stored blobs that are no longer referenced. */
 export async function deleteEmailsPermanently(env: Bindings, emailIds: string[]): Promise<number> {
   if (emailIds.length === 0) return 0;
-  const keys = await collectR2KeysForEmails(env, emailIds);
+  const keys = await collectStorageKeysForEmails(env, emailIds);
   let deleted = 0;
   for (let i = 0; i < emailIds.length; i += 50) {
     const chunk = emailIds.slice(i, i + 50);
     const res = await env.DB.prepare(`DELETE FROM emails WHERE id IN (${chunk.map(() => '?').join(', ')})`).bind(...chunk).run();
     deleted += Number(res.meta?.changes || 0);
   }
-  await cleanupUnreferencedR2Keys(env, keys);
+  await cleanupUnreferencedStorageKeys(env, keys);
   return deleted;
 }
 

@@ -2499,10 +2499,11 @@ function LanguageSection({
 
 function StorageSection({ storage, user }: { storage: StorageInfo; user: AuthUser }) {
   const used = storage?.used_bytes || 0;
-  const quota = storage?.quota_bytes || user.storage_quota_mb * 1024 * 1024;
-  const percent = storage?.percent ?? formatStoragePercent(used, quota);
+  const quota = storage?.quota_bytes ?? user.storage_quota_mb * 1024 * 1024;
+  const unlimited = quota <= 0;
+  const percent = unlimited ? 0 : (storage?.percent ?? formatStoragePercent(used, quota));
   const barWidth = Math.min(100, Math.max(0, percent));
-  const nearLimit = percent >= 90;
+  const nearLimit = !unlimited && percent >= 90;
   const remaining = Math.max(0, quota - used);
 
   return (
@@ -2514,10 +2515,14 @@ function StorageSection({ storage, user }: { storage: StorageInfo; user: AuthUse
           <div>
             <h3 className="settings-card-title">Storage usage</h3>
             <p className="settings-help">
-              {formatBytes(used)} of {formatBytes(quota)} used ({percent}%).
+              {unlimited
+                ? `${formatBytes(used)} used · Unlimited storage`
+                : `${formatBytes(used)} of ${formatBytes(quota)} used (${percent}%).`}
             </p>
           </div>
-          <span className={cx('badge', nearLimit ? 'badge-danger' : percent > 75 ? 'badge-warn' : 'badge-success')}>{nearLimit ? 'Almost full' : percent > 75 ? 'Getting full' : 'Plenty of space'}</span>
+          <span className={cx('badge', nearLimit ? 'badge-danger' : percent > 75 ? 'badge-warn' : 'badge-success')}>
+            {unlimited ? 'Unlimited storage' : nearLimit ? 'Almost full' : percent > 75 ? 'Getting full' : 'Plenty of space'}
+          </span>
         </div>
 
         <div
@@ -2556,7 +2561,7 @@ function StorageSection({ storage, user }: { storage: StorageInfo; user: AuthUse
             </span>
             <div>
               <div className="settings-storage-stat-label">Available</div>
-              <div className="settings-storage-stat-value">{formatBytes(remaining)}</div>
+              <div className="settings-storage-stat-value">{unlimited ? 'Unlimited' : formatBytes(remaining)}</div>
             </div>
           </div>
           <div className="settings-storage-stat">
@@ -2565,7 +2570,7 @@ function StorageSection({ storage, user }: { storage: StorageInfo; user: AuthUse
             </span>
             <div>
               <div className="settings-storage-stat-label">Quota</div>
-              <div className="settings-storage-stat-value">{formatBytes(quota)}</div>
+              <div className="settings-storage-stat-value">{unlimited ? 'Unlimited' : formatBytes(quota)}</div>
             </div>
           </div>
         </div>
@@ -2583,8 +2588,10 @@ function StorageSection({ storage, user }: { storage: StorageInfo; user: AuthUse
         <div className="settings-info-box">
           <FileText size={17} />
           <p>
-            <strong>How storage works.</strong> AeroMail counts attachments in your mailbox, including sent messages and files in Trash. Your quota is{' '}
-            {user.storage_quota_mb.toLocaleString()} MB and is managed by a platform administrator. Contact your administrator to request more space.
+            <strong>How storage works.</strong> AeroMail counts attachments in your mailbox, including sent messages and files in Trash.{' '}
+            {unlimited
+              ? 'Your storage quota is unlimited.'
+              : `Your quota is ${user.storage_quota_mb.toLocaleString()} MB and is managed by a platform administrator. Contact your administrator to request more space.`}
           </p>
         </div>
       </div>

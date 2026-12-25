@@ -3,7 +3,7 @@ import type { AuthUser } from '../shared/types';
 export interface QueueJob {
   type: 'outbound' | 'inbound_raw' | 'dispatch_due' | 'retry_deferred';
   deliveryId?: string;
-  r2Key?: string;
+  storageKey?: string;
   envelopeFrom?: string;
   envelopeTo?: string;
   receivedAt?: string;
@@ -12,7 +12,6 @@ export interface QueueJob {
 
 export interface Bindings {
   DB: D1Database;
-  BUCKET: R2Bucket;
   KV: KVNamespace;
   MAILBOX_ROOM: DurableObjectNamespace;
   EMAIL_QUEUE: Queue<QueueJob>;
@@ -26,15 +25,11 @@ export interface Bindings {
   EMAIL_PROVIDER?: string;
   SPF_INCLUDE?: string;
   QUEUE_NAME?: string;
+  WORKER_NAME?: string;
 
   // Secrets — set with `wrangler secret put`, never in source control
   SESSION_SECRET?: string;
   ENCRYPTION_KEY?: string;
-  RESEND_API_KEY?: string;
-  POSTMARK_SERVER_TOKEN?: string;
-  SMTP_RELAY_URL?: string;
-  SMTP_RELAY_SECRET?: string;
-  EMAIL_FROM?: string;
   INBOUND_WEBHOOK_SECRET?: string;
   EMAIL_WEBHOOK_SECRET?: string;
   TURNSTILE_SECRET_KEY?: string;

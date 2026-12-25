@@ -2,6 +2,7 @@ import type { Bindings } from '../env';
 import type { Address, MailFolder, SystemSettings } from '../../shared/types';
 import { isValidEmail } from '../../shared/text';
 import { newId, nowIso } from '../lib/crypto';
+import { putBlob } from '../lib/storage';
 import { notifyUser } from '../durable/MailboxRoom';
 import {
   addNotification,
@@ -213,14 +214,14 @@ export async function deliverLocalCopy(env: Bindings, input: DeliverLocalInput):
       const attId = newId('att');
       try {
         await env.DB.prepare(
-          `INSERT INTO attachments (id, email_id, uploader_id, r2_key, filename, content_type, size_bytes, is_inline, content_id, scan_status, created_at)
+          `INSERT INTO attachments (id, email_id, uploader_id, storage_key, filename, content_type, size_bytes, is_inline, content_id, scan_status, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
           .bind(
             attId,
             emailId,
             uploaderId,
-            meta.r2_key,
+            meta.storage_key,
             meta.filename,
             meta.content_type,
             meta.size_bytes,
@@ -242,16 +243,16 @@ export async function deliverLocalCopy(env: Bindings, input: DeliverLocalInput):
       const key = `attachments/${user.id}/${attId}`;
       const isInline = Boolean(att.contentId) && /^image\/(png|jpe?g|gif|webp)$/i.test(att.contentType);
       try {
-        await env.BUCKET.put(key, att.data, { httpMetadata: { contentType: att.contentType || 'application/octet-stream' } });
+        await putBlob(env, key, att.data, { contentType: att.contentType || 'application/octet-stream' });
         await env.DB.prepare(
-          `INSERT INTO attachments (id, email_id, uploader_id, r2_key, filename, content_type, size_bytes, is_inline, content_id, scan_status, created_at)
+          `INSERT INTO attachments (id, email_id, uploader_id, storage_key, filename, content_type, size_bytes, is_inline, content_id, scan_status, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'not_scanned', ?)`,
         )
           .bind(attId, emailId, user.id, key, att.filename, att.contentType, att.data.byteLength, isInline ? 1 : 0, isInline ? att.contentId : att.contentId, now)
           .run();
         attachmentRows.push({
           id: attId,
-          r2_key: key,
+          storage_key: key,
           filename: att.filename,
           content_type: att.contentType,
           size_bytes: att.data.byteLength,

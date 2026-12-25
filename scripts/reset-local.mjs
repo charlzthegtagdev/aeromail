@@ -1,4 +1,4 @@
-// Resets all local AeroMail state (D1, R2, KV, Durable Objects) and re-applies migrations.
+// Resets all local AeroMail state (D1, KV, Durable Objects) and re-applies migrations.
 // The demo dataset is seeded automatically on the next API request while DEMO_MODE=true.
 //
 // Usage: npm run db:reset:local   (stop `npm run dev` first)

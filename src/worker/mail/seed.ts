@@ -3,6 +3,7 @@ import type { RoleId } from '../../shared/types';
 import { domainOf, htmlToPlainText, isValidEmail, makeSnippet, normalizeSubject } from '../../shared/text';
 import { base64ToBytes, hashPassword } from '../lib/crypto';
 import { normalizePreferences } from '../lib/settings';
+import { putBlob } from '../lib/storage';
 
 let seededThisIsolate = false;
 let seedPromise: Promise<void> | null = null;
@@ -332,7 +333,7 @@ async function seedDemoData(env: Bindings): Promise<void> {
     for (const [idx, att] of (s.attachments || []).entries()) {
       const bytes = typeof att.content === 'string' ? new TextEncoder().encode(att.content) : att.content;
       const key = `seed/attachments/${s.key}/${idx}-${att.filename}`;
-      await env.BUCKET.put(key, bytes, { httpMetadata: { contentType: att.contentType } });
+      await putBlob(env, key, bytes, { contentType: att.contentType });
       attachmentSize += bytes.byteLength;
       preparedAttachments.push({ id: `seed-att-${s.key}-${idx}`, key, filename: att.filename, contentType: att.contentType, size: bytes.byteLength });
     }
@@ -393,7 +394,7 @@ async function seedDemoData(env: Bindings): Promise<void> {
     for (let i = 0; i < preparedAttachments.length; i += 1) {
       const a = preparedAttachments[i];
       await env.DB.prepare(
-        `INSERT OR IGNORE INTO attachments (id, email_id, uploader_id, r2_key, filename, content_type, size_bytes, is_inline, content_id, scan_status, created_at)
+        `INSERT OR IGNORE INTO attachments (id, email_id, uploader_id, storage_key, filename, content_type, size_bytes, is_inline, content_id, scan_status, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, 'clean', ?)`,
       )
         .bind(a.id, emailId, owner.id, a.key, a.filename, a.contentType, a.size, createdAt)

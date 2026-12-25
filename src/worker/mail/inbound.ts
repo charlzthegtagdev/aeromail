@@ -4,6 +4,7 @@ import type { Address } from '../../shared/types';
 import { domainOf, isValidEmail, splitAddress } from '../../shared/text';
 import { newId, nowIso } from '../lib/crypto';
 import { loadSettings } from '../lib/settings';
+import { deleteBlob, getBlob } from '../lib/storage';
 import { deliverLocalCopy } from './deliver';
 import { forwardDeliveredEmail } from './outbound';
 import { insertEmailLog, normalizeIncomingMessage, type IncomingMessage } from './shared';
@@ -226,20 +227,20 @@ export async function ingestInboundMessage(
   return { delivered, skipped };
 }
 
-/** Queue job: parse a raw message stored in R2 by the Email Worker entry point. */
+/** Queue job: parse a raw message stored in D1 blob storage by the Email Worker entry point. */
 export async function processInboundRawJob(env: Bindings, job: QueueJob): Promise<{ delivered: number; skipped: number }> {
-  if (!job.r2Key) return { delivered: 0, skipped: 0 };
-  const object = await env.BUCKET.get(job.r2Key);
+  if (!job.storageKey) return { delivered: 0, skipped: 0 };
+  const object = await getBlob(env, job.storageKey);
   if (!object) {
-    console.warn('raw inbound object missing', job.r2Key);
+    console.warn('raw inbound object missing', job.storageKey);
     return { delivered: 0, skipped: 0 };
   }
-  const raw = await object.arrayBuffer();
+  const raw = object.data;
   const envelopeTo = splitEnvelopeRecipients(job.envelopeTo);
   const message = await parseRawInbound(raw, job.envelopeFrom || '', job.envelopeTo || '', job.authResults);
   // Remove the raw copy after parsing to minimize content retention.
   try {
-    await env.BUCKET.delete(job.r2Key);
+    await deleteBlob(env, job.storageKey);
   } catch (err) {
     console.warn('raw inbound cleanup failed', err);
   }

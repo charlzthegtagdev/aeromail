@@ -6,6 +6,7 @@ import {
   ArrowRight,
   CircleHelp,
   CircleUser,
+  Cloud,
   ExternalLink,
   Globe,
   House,
@@ -33,6 +34,7 @@ import { cx } from '../lib/format';
 import type { AdminOverviewResponse } from '../../shared/types';
 import AdminSettingsPage from './AdminSettingsPage';
 import AuditPage from './AuditPage';
+import CloudflarePage from './CloudflarePage';
 import DomainsPage from './DomainsPage';
 import EmailOpsPage from './EmailOpsPage';
 import HomePage from './HomePage';
@@ -58,6 +60,7 @@ const PAGE_TITLES: Record<string, string> = {
   '/admin': 'Home',
   '/admin/users': 'Directory',
   '/admin/domains': 'Domains',
+  '/admin/cloudflare': 'Cloudflare',
   '/admin/email': 'Email operations',
   '/admin/security': 'Security',
   '/admin/roles': 'Roles & access',
@@ -178,6 +181,7 @@ export default function AdminApp() {
     { to: '/admin', label: 'Home', icon: <House size={20} />, show: can('dashboard.view'), end: true },
     { to: '/admin/users', label: 'Directory', icon: <Users size={20} />, show: can('users.view'), end: false },
     { to: '/admin/domains', label: 'Domains', icon: <Globe size={20} />, show: can('domains.view'), end: false },
+    { to: '/admin/cloudflare', label: 'Cloudflare', icon: <Cloud size={20} />, show: can('domains.view'), end: false },
     {
       to: '/admin/email',
       label: 'Email operations',
@@ -241,6 +245,7 @@ export default function AdminApp() {
     { to: '/admin/email?tab=queue', label: 'Queue monitor', icon: <Server size={18} />, show: can('queue.manage') },
     { to: '/admin/users', label: 'Users & access', icon: <Users size={18} />, show: can('users.view') },
     { to: '/admin/domains', label: 'Domains & DNS guide', icon: <Globe size={18} />, show: can('domains.view') },
+    { to: '/admin/cloudflare', label: 'Cloudflare setup & token', icon: <Cloud size={18} />, show: can('domains.view') },
     { to: '/admin/security', label: 'Security & privacy register', icon: <ShieldCheck size={18} />, show: can('security.manage') },
     { to: '/admin/audit', label: 'Administrative audit log', icon: <ScrollText size={18} />, show: can('audit.view') },
   ].filter((t) => t.show);
@@ -382,6 +387,11 @@ export default function AdminApp() {
                     <Globe size={18} aria-hidden="true" /> Domains
                   </Link>
                 )}
+                {can('domains.view') && (
+                  <Link to="/admin/cloudflare" className="menu-item" role="menuitem" onClick={() => setOpenMenu(null)}>
+                    <Cloud size={18} aria-hidden="true" /> Cloudflare
+                  </Link>
+                )}
                 {can('settings.view') && (
                   <Link to="/admin/settings" className="menu-item" role="menuitem" onClick={() => setOpenMenu(null)}>
                     <Settings size={18} aria-hidden="true" /> System settings
@@ -497,6 +507,7 @@ export default function AdminApp() {
               <Route index element={<HomePage />} />
               <Route path="users" element={<UsersPage />} />
               <Route path="domains" element={<DomainsPage />} />
+              <Route path="cloudflare" element={<CloudflarePage />} />
               <Route path="email" element={<EmailOpsPage />} />
               <Route path="security" element={<SecurityPage />} />
               <Route path="roles" element={<RolesPage />} />
@@ -583,8 +594,12 @@ export default function AdminApp() {
               accounts.
             </li>
             <li>
-              <strong>Domains</strong> — add domains, copy MX/SPF/DKIM/DMARC records, verify DNS, rotate DKIM keys, and set
-              domain sending policies.
+              <strong>Domains</strong> — add domains, copy MX/SPF/DKIM/DMARC records, verify DNS, and set domain sending
+              policies. Domains added with Cloudflare get their records and routing from Cloudflare.
+            </li>
+            <li>
+              <strong>Cloudflare</strong> — a Super Administrator connects one API token. AeroMail uses it to set up MX,
+              SPF, DMARC, Email Routing, and Email Sending for each domain, and to send outbound mail.
             </li>
             <li>
               <strong>Email operations</strong> — delivery metadata logs, queue monitoring, bounce tracking, retries, and

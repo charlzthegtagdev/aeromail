@@ -9,6 +9,7 @@ import { loadSettings, publicConfig } from './lib/settings';
 import { authRoutes } from './routes/auth';
 import { accountRoutes } from './routes/account';
 import { adminRoutes } from './routes/admin';
+import { cloudflareRoutes } from './routes/cloudflare';
 import { mailRoutes } from './routes/mail';
 import { webhookRoutes } from './routes/webhooks';
 import { ensureDemoSeed } from './mail/seed';
@@ -183,6 +184,7 @@ app.route('/api/auth', authRoutes);
 app.route('/api', webhookRoutes);
 app.route('/api', accountRoutes);
 app.route('/api', mailRoutes);
+app.route('/api/admin/cloudflare', cloudflareRoutes);
 app.route('/api/admin', adminRoutes);
 
 // ---------------------------------------------------------------------------

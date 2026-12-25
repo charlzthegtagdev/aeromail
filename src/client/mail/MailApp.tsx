@@ -1134,7 +1134,7 @@ function MailAppInner({ user }: { user: AuthUser }) {
               <span style={{ width: `${Math.max(2, storagePercent)}%`, background: storagePercent > 90 ? 'var(--danger)' : undefined }} />
             </div>
             <div className="side-storage-text">
-              {formatBytes(storageUsed)} of {formatBytes(storageQuota)} used
+              {storageQuota > 0 ? `${formatBytes(storageUsed)} of ${formatBytes(storageQuota)} used` : `${formatBytes(storageUsed)} used · Unlimited`}
             </div>
             <Link to="/settings" className="side-storage-link" onClick={() => setMobileNavOpen(false)}>
               Manage storage

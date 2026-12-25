@@ -1,5 +1,6 @@
 import type { Bindings, QueueJob } from '../env';
 import { newId, nowIso } from '../lib/crypto';
+import { putBlob } from '../lib/storage';
 import { processInboundRawJob } from './inbound';
 import { processDueScheduled, processOutboundDelivery, requeueDeferredDeliveries, runCron } from './outbound';
 import { setSystemState } from './shared';
@@ -61,8 +62,8 @@ export async function scheduledHandler(_controller: ScheduledController, env: Bi
 }
 
 /**
- * Cloudflare Email Routing entry point. Raw messages are written to R2 and
- * queued for parsing so the SMTP handshake stays fast and bounded.
+ * Cloudflare Email Routing entry point. Raw messages are written to D1 blob
+ * storage and queued for parsing so the SMTP handshake stays fast and bounded.
  */
 export async function emailHandler(message: ForwardableEmailMessage, env: Bindings, ctx: ExecutionContext): Promise<void> {
   const maxBytes = 30 * 1024 * 1024;
@@ -87,12 +88,12 @@ export async function emailHandler(message: ForwardableEmailMessage, env: Bindin
     return;
   }
   const key = `raw-inbound/${newId('raw')}.eml`;
-  await env.BUCKET.put(key, raw, { httpMetadata: { contentType: 'message/rfc822' } });
+  await putBlob(env, key, raw, { contentType: 'message/rfc822' });
   const auth = message.headers?.get?.('authentication-results') || message.headers?.get?.('received-spf') || '';
   const envelopeTo = Array.isArray(message.to) ? message.to.join(',') : String(message.to || '');
   const job: QueueJob = {
     type: 'inbound_raw',
-    r2Key: key,
+    storageKey: key,
     envelopeFrom: message.from || '',
     envelopeTo,
     receivedAt: nowIso(),

@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import { Link } from 'react-router-dom';
 import {
   CheckCircle2,
   CircleAlert,
+  Cloud,
   Copy,
   Globe,
   KeyRound,
@@ -18,7 +20,14 @@ import { api } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import { useToast } from '../lib/toast';
 import { Modal } from '../components/Modal';
-import type { AdminDomainRow, DnsRecord, PublicConfig } from '../../shared/types';
+import type {
+  AdminDomainRow,
+  CloudflareDomainSetupResponse,
+  CloudflareStatusResponse,
+  CloudflareStep,
+  DnsRecord,
+  PublicConfig,
+} from '../../shared/types';
 import { cx, formatRelative } from '../lib/format';
 import {
   ConfirmModal,
@@ -98,7 +107,9 @@ export default function DomainsPage() {
   const toast = useToast();
   const { data, loading, error, reload } = useAdminData<DomainsResponse>('/api/admin/domains');
   const configState = useAdminData<PublicConfig>('/api/public/config');
+  const cfState = useAdminData<CloudflareStatusResponse>('/api/admin/cloudflare');
   const demoMode = Boolean(configState.data?.demo_mode);
+  const cfConnected = Boolean(cfState.data?.configured);
 
   const canManage = can('domains.manage');
   const isGlobalAdmin = user?.role === 'super_admin' || user?.role === 'admin';
@@ -116,6 +127,9 @@ export default function DomainsPage() {
   const [policyError, setPolicyError] = useState<string | null>(null);
   const [policySaving, setPolicySaving] = useState(false);
   const [verifying, setVerifying] = useState<'dns' | 'simulate' | null>(null);
+  const [setupSteps, setSetupSteps] = useState<{ domainId: string; steps: CloudflareStep[] } | null>(null);
+  const [setupRunning, setSetupRunning] = useState(false);
+  const [setupError, setSetupError] = useState<string | null>(null);
 
   const [confirm, setConfirm] = useState<ConfirmState | null>(null);
   const [confirmLoading, setConfirmLoading] = useState(false);
@@ -133,6 +147,7 @@ export default function DomainsPage() {
       setSelectedId(created.id);
       setPolicy(toPolicyForm(created));
       setPolicyError(null);
+      setSetupError(null);
       setPendingOpenId(null);
     }
   }, [data, pendingOpenId]);
@@ -148,13 +163,17 @@ export default function DomainsPage() {
     setSelectedId(domain.id);
     setPolicy(toPolicyForm(domain));
     setPolicyError(null);
+    setSetupSteps(null);
+    setSetupError(null);
   };
 
   const closeDomain = () => {
-    if (policySaving || verifying) return;
+    if (policySaving || verifying || setupRunning) return;
     setSelectedId(null);
     setPolicy(null);
     setPolicyError(null);
+    setSetupSteps(null);
+    setSetupError(null);
   };
 
   const openAdd = () => {
@@ -177,12 +196,22 @@ export default function DomainsPage() {
     setAddSaving(true);
     setAddError(null);
     try {
-      const res = await api<{ domain: AdminDomainRow }>('/api/admin/domains', {
+      const res = await api<CloudflareDomainSetupResponse>('/api/admin/domains', {
         method: 'POST',
         body: { name },
       });
       setAddOpen(false);
-      toast.success(`${name} was added. Publish its DNS records, then verify.`);
+      if (res.steps?.length && res.domain?.id) {
+        setSetupSteps({ domainId: res.domain.id, steps: res.steps });
+        setSetupError(null);
+        if (res.verified) {
+          toast.success(`${name} was added. Cloudflare DNS, routing, and sending are set up.`);
+        } else {
+          toast.info(`${name} was added. Review the Cloudflare setup results.`);
+        }
+      } else {
+        toast.success(`${name} was added. Publish its DNS records, then verify.`);
+      }
       if (res.domain?.id) setPendingOpenId(res.domain.id);
       reload();
     } catch (err) {
@@ -205,7 +234,11 @@ export default function DomainsPage() {
       const updated = res.domain;
       const status = updated?.status || 'pending';
       if (status === 'verified') {
-        toast.success(`${selected.name} is verified. MX, SPF, DKIM, and DMARC checks passed.`);
+        toast.success(
+          updated?.cloudflare
+            ? `${selected.name} is verified. Cloudflare MX and SPF records pass.`
+            : `${selected.name} is verified. MX, SPF, DKIM, and DMARC checks passed.`,
+        );
       } else {
         const failed = Object.entries(updated?.dns_checks || {})
           .filter(([, check]) => check.status !== 'pass')
@@ -221,6 +254,31 @@ export default function DomainsPage() {
       toast.error(errorMessage(err));
     } finally {
       setVerifying(null);
+    }
+  };
+
+  const runCloudflareSetup = async () => {
+    if (!selected) return;
+    setSetupRunning(true);
+    setSetupError(null);
+    try {
+      const res = await api<CloudflareDomainSetupResponse>(`/api/admin/cloudflare/domains/${selected.id}/setup`, {
+        method: 'POST',
+        body: {},
+      });
+      setSetupSteps({ domainId: selected.id, steps: res.steps || [] });
+      if (res.verified) {
+        toast.success(`Cloudflare setup finished for ${selected.name}.`);
+      } else {
+        toast.info(`Cloudflare setup ran for ${selected.name}. Review the results.`);
+      }
+      reload();
+    } catch (err) {
+      const message = errorMessage(err);
+      setSetupError(message);
+      toast.error(message);
+    } finally {
+      setSetupRunning(false);
     }
   };
 
@@ -323,6 +381,7 @@ export default function DomainsPage() {
 
   const dnsRecords = selected?.dns_records || [];
   const checks = selected?.dns_checks || {};
+  const activeSetupSteps = setupSteps && selected && setupSteps.domainId === selected.id ? setupSteps.steps : null;
 
   return (
     <div className="admin-page">
@@ -396,13 +455,24 @@ export default function DomainsPage() {
           <ShieldCheck size={20} />
         </div>
         <div>
-          <strong>How domain verification works</strong>
-          <p>
-            Add your domain, then create the four DNS records shown in its details: MX for inbound routing, SPF and DKIM
-            for sender authentication, and DMARC for policy reporting. After DNS propagates, select <em>Verify DNS</em>.
-            Sending stays restricted according to each domain&apos;s policy. {!demoMode && 'DNS checks use live DNS-over-HTTPS lookups.'}
-            {demoMode && ' Demo mode also offers a simulated verification button so you can test the full flow locally.'}
-          </p>
+          <strong>{cfConnected ? 'Cloudflare sets up your DNS' : 'How domain verification works'}</strong>
+          {cfConnected ? (
+            <p>
+              Your Cloudflare token is connected. Add a domain that is active in Cloudflare. AeroMail turns on Email
+              Routing, points the catch-all rule to your Worker, adds DMARC, and enables Email Sending for the domain.
+              Run setup again from a domain&apos;s details at any time. Manage the token on the{' '}
+              <Link to="/admin/cloudflare">Cloudflare page</Link>.
+            </p>
+          ) : (
+            <p>
+              Add your domain, then create the four DNS records shown in its details: MX for inbound routing, SPF and DKIM
+              for sender authentication, and DMARC for policy reporting. After DNS propagates, select <em>Verify DNS</em>.
+              Sending stays restricted according to each domain&apos;s policy. {!demoMode && 'DNS checks use live DNS-over-HTTPS lookups.'}
+              {demoMode && ' Demo mode also offers a simulated verification button so you can test the full flow locally.'}{' '}
+              To let AeroMail set up MX, SPF, DMARC, and routing for you, connect a token on the{' '}
+              <Link to="/admin/cloudflare">Cloudflare page</Link>.
+            </p>
+          )}
         </div>
       </div>
 
@@ -476,6 +546,7 @@ export default function DomainsPage() {
                             <div className="admin-domain-name">
                               {domain.name}
                               {domain.is_primary && <span className="badge badge-accent">Primary</span>}
+                              {domain.cloudflare && <span className="admin-flag">Cloudflare</span>}
                             </div>
                             <div className="admin-cell-sub">
                               DKIM selector <code>{domain.dkim_selector}</code>
@@ -501,7 +572,9 @@ export default function DomainsPage() {
                         <span className="admin-mono-pill">p={domain.dmarc_policy}</span>
                       </td>
                       <td>
-                        {domain.catch_all ? (
+                        {domain.cloudflare?.catch_all_worker ? (
+                          <span className="admin-catchall-on">Cloudflare → Worker</span>
+                        ) : domain.catch_all ? (
                           <span className="admin-catchall-on" title={domain.catch_all_target || ''}>
                             {domain.catch_all_target || 'Enabled'}
                           </span>
@@ -535,7 +608,11 @@ export default function DomainsPage() {
           if (!addSaving) setAddOpen(false);
         }}
         title="Add a domain"
-        subtitle="AeroMail will generate DKIM keys and the DNS records you need to publish."
+        subtitle={
+          cfConnected
+            ? 'AeroMail will add the domain and set up Cloudflare DNS, routing, and sending.'
+            : 'AeroMail will generate DKIM keys and the DNS records you need to publish.'
+        }
         size="md"
         footer={
           <>
@@ -568,8 +645,17 @@ export default function DomainsPage() {
             </span>
           </label>
           <InlineNotice tone="info">
-            New domains start in <strong>pending</strong> status. Mailboxes cannot be created on a domain until its MX,
-            SPF, DKIM, and DMARC records pass verification.
+            {cfConnected ? (
+              <>
+                The domain must already be active in your Cloudflare account. AeroMail will create MX, SPF, DKIM, and
+                DMARC records, enable Email Routing, and onboard Email Sending automatically.
+              </>
+            ) : (
+              <>
+                New domains start in <strong>pending</strong> status. Mailboxes cannot be created on a domain until its
+                MX, SPF, DKIM, and DMARC records pass verification.
+              </>
+            )}
           </InlineNotice>
         </form>
       </Modal>
@@ -632,6 +718,22 @@ export default function DomainsPage() {
                 )}
               </div>
               <div className="admin-domain-actions-buttons">
+                {canManage && selected.cloudflare && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => void runCloudflareSetup()}
+                    disabled={verifying !== null || policySaving || setupRunning}
+                    title="Set up MX, SPF, DMARC, Email Routing, and Email Sending in Cloudflare"
+                  >
+                    {setupRunning ? (
+                      <LoaderCircle size={15} className="admin-spin" aria-hidden="true" />
+                    ) : (
+                      <Cloud size={15} aria-hidden="true" />
+                    )}
+                    Run Cloudflare setup
+                  </button>
+                )}
                 {canManage && (
                   <button
                     type="button"
@@ -663,7 +765,7 @@ export default function DomainsPage() {
                     Simulate verification
                   </button>
                 )}
-                {canManage && (
+                {canManage && !selected.cloudflare && (
                   <button
                     type="button"
                     className="btn btn-secondary btn-sm"
@@ -694,17 +796,33 @@ export default function DomainsPage() {
 
             {selected.status !== 'verified' && (
               <InlineNotice tone="warn">
-                <strong>This domain is not verified yet.</strong> Publish all four DNS records below, wait for DNS
-                propagation, then select <em>Verify DNS</em>
-                {demoMode ? ' or use the demo-only simulation button.' : '.'}
+                {selected.cloudflare ? (
+                  <>
+                    <strong>This domain is not verified yet.</strong> Run Cloudflare setup or wait for Cloudflare DNS to
+                    update, then select <em>Verify DNS</em>
+                    {demoMode ? ' or use the demo-only simulation button.' : '.'}
+                  </>
+                ) : (
+                  <>
+                    <strong>This domain is not verified yet.</strong> Publish all four DNS records below, wait for DNS
+                    propagation, then select <em>Verify DNS</em>
+                    {demoMode ? ' or use the demo-only simulation button.' : '.'}
+                  </>
+                )}
               </InlineNotice>
             )}
+
+            {setupError && <InlineNotice tone="danger">{setupError}</InlineNotice>}
 
             <section className="admin-detail-section" aria-labelledby="dns-records-heading">
               <div className="admin-detail-section-head">
                 <div>
-                  <h3 id="dns-records-heading">DNS records to publish</h3>
-                  <p>Add these records at the DNS provider that hosts {selected.name}. Keep the proxy/cloud setting off for MX.</p>
+                  <h3 id="dns-records-heading">{selected.cloudflare ? 'DNS records managed by Cloudflare' : 'DNS records to publish'}</h3>
+                  <p>
+                    {selected.cloudflare
+                      ? `AeroMail manages these records in Cloudflare for ${selected.name}. Run Cloudflare setup again if a record is missing.`
+                      : `Add these records at the DNS provider that hosts ${selected.name}. Keep the proxy/cloud setting off for MX.`}
+                  </p>
                 </div>
                 <div className="admin-dns-checklist" aria-label="DNS verification summary">
                   {(['mx', 'spf', 'dkim', 'dmarc'] as const).map((key) => {
@@ -719,10 +837,42 @@ export default function DomainsPage() {
                 </div>
               </div>
 
+              {activeSetupSteps && activeSetupSteps.length > 0 && (
+                <div className="admin-cf-stack">
+                  {activeSetupSteps.map((step) => (
+                    <div key={step.key} className="admin-cf-step">
+                      <span
+                        className={
+                          step.ok
+                            ? 'admin-cf-step-icon admin-cf-step-icon--ok'
+                            : 'admin-cf-step-icon admin-cf-step-icon--bad'
+                        }
+                      >
+                        {step.ok ? <CheckCircle2 size={18} aria-hidden="true" /> : <XCircle size={18} aria-hidden="true" />}
+                      </span>
+                      <div className="admin-cf-step-body">
+                        <strong>{step.label}</strong>
+                        <span>{step.detail}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
               <ol className="admin-dns-steps">
-                <li>Sign in to the DNS provider for {selected.name}.</li>
-                <li>Create each record below with the exact type, name/host, and value shown.</li>
-                <li>Wait for DNS propagation (often minutes, sometimes a few hours), then run Verify DNS.</li>
+                {selected.cloudflare ? (
+                  <>
+                    <li>Make sure {selected.name} is active in Cloudflare with Cloudflare nameservers.</li>
+                    <li>Select Run Cloudflare setup to create or fix MX, SPF, DKIM, DMARC, and Email Routing.</li>
+                    <li>Wait for Cloudflare DNS to update, then run Verify DNS.</li>
+                  </>
+                ) : (
+                  <>
+                    <li>Sign in to the DNS provider for {selected.name}.</li>
+                    <li>Create each record below with the exact type, name/host, and value shown.</li>
+                    <li>Wait for DNS propagation (often minutes, sometimes a few hours), then run Verify DNS.</li>
+                  </>
+                )}
               </ol>
 
               <div className="admin-table-scroll admin-dns-table-wrap">
@@ -888,33 +1038,44 @@ export default function DomainsPage() {
                   </label>
                 </div>
 
-                <label className="field">
-                  <span className="field-label">MX host</span>
-                  <input
-                    className="input"
-                    value={policy.mx_host}
-                    onChange={(e) => setPolicy({ ...policy, mx_host: e.target.value })}
-                    placeholder="mx.aeromail.app"
-                    spellCheck={false}
-                    disabled={!canManage}
-                  />
-                  <span className="field-hint">Hostname that receives inbound mail for this domain. The MX record points to this host.</span>
-                </label>
+                {selected.cloudflare ? (
+                  <div className="field admin-form-span-2">
+                    <InlineNotice tone="info">
+                      Cloudflare Email Routing provides the MX host and Cloudflare Email Sending sets the SPF record for
+                      this domain. AeroMail manages these records in Cloudflare for you.
+                    </InlineNotice>
+                  </div>
+                ) : (
+                  <>
+                    <label className="field">
+                      <span className="field-label">MX host</span>
+                      <input
+                        className="input"
+                        value={policy.mx_host}
+                        onChange={(e) => setPolicy({ ...policy, mx_host: e.target.value })}
+                        placeholder="mx.aeromail.app"
+                        spellCheck={false}
+                        disabled={!canManage}
+                      />
+                      <span className="field-hint">Hostname that receives inbound mail for this domain. The MX record points to this host.</span>
+                    </label>
 
-                <label className="field admin-form-span-2">
-                  <span className="field-label">SPF include</span>
-                  <input
-                    className="input"
-                    value={policy.spf_include}
-                    onChange={(e) => setPolicy({ ...policy, spf_include: e.target.value })}
-                    placeholder="_spf.aeromail.app"
-                    spellCheck={false}
-                    disabled={!canManage}
-                  />
-                  <span className="field-hint">
-                    Domain included in the SPF TXT record: <code>v=spf1 include:{policy.spf_include || '_spf.aeromail.app'} ~all</code>
-                  </span>
-                </label>
+                    <label className="field admin-form-span-2">
+                      <span className="field-label">SPF include</span>
+                      <input
+                        className="input"
+                        value={policy.spf_include}
+                        onChange={(e) => setPolicy({ ...policy, spf_include: e.target.value })}
+                        placeholder="_spf.aeromail.app"
+                        spellCheck={false}
+                        disabled={!canManage}
+                      />
+                      <span className="field-hint">
+                        Domain included in the SPF TXT record: <code>v=spf1 include:{policy.spf_include || '_spf.aeromail.app'} ~all</code>
+                      </span>
+                    </label>
+                  </>
+                )}
               </form>
             </section>
 
@@ -932,12 +1093,14 @@ export default function DomainsPage() {
                 <strong>{formatRelative(selected.created_at)}</strong>
               </div>
               <div>
-                <span>DKIM key</span>
-                <strong>{selected.dkim_public_key ? 'Generated' : 'Not generated'}</strong>
+                <span>{selected.cloudflare ? 'DNS & routing' : 'DKIM key'}</span>
+                <strong>
+                  {selected.cloudflare ? 'Managed by Cloudflare' : selected.dkim_public_key ? 'Generated' : 'Not generated'}
+                </strong>
               </div>
             </section>
 
-            {!selected.dkim_public_key && (
+            {!selected.dkim_public_key && !selected.cloudflare && (
               <InlineNotice tone="warn">
                 <TriangleAlert size={16} aria-hidden="true" /> No DKIM public key exists for this domain yet. Use{' '}
                 <strong>Rotate DKIM</strong> to generate one, or re-add the domain if key generation failed.

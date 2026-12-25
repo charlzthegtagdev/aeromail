@@ -33,15 +33,15 @@ export const DEFAULT_SETTINGS: SystemSettings = {
   default_role: 'user',
   max_attachment_mb: 25,
   max_recipients: 50,
-  default_storage_quota_mb: 5120,
-  default_daily_send_limit: 200,
+  default_storage_quota_mb: 0,
+  default_daily_send_limit: 0,
   maintenance_mode: false,
   maintenance_message: 'AeroMail is being upgraded. Please try again shortly.',
   session_ttl_hours: 168,
   password_min_length: 10,
   max_login_attempts: 8,
   turnstile_enabled: false,
-  email_provider: 'capture',
+  email_provider: 'cloudflare',
   provider_from_name: 'AeroMail',
   mx_host: 'mx.aeromail.app',
   spf_include: '_spf.aeromail.app',
@@ -56,7 +56,7 @@ function envDefaults(env: Bindings): SystemSettings {
   return {
     ...DEFAULT_SETTINGS,
     email_provider:
-      env.EMAIL_PROVIDER === 'resend' || env.EMAIL_PROVIDER === 'postmark' || env.EMAIL_PROVIDER === 'smtp_bridge' || env.EMAIL_PROVIDER === 'capture'
+      env.EMAIL_PROVIDER === 'cloudflare' || env.EMAIL_PROVIDER === 'capture'
         ? env.EMAIL_PROVIDER
         : DEFAULT_SETTINGS.email_provider,
     provider_from_name: env.APP_NAME || DEFAULT_SETTINGS.provider_from_name,
@@ -100,13 +100,13 @@ export function sanitizeSettings(input: Partial<Record<keyof SystemSettings, unk
   }
   out.max_attachment_mb = Math.min(50, Math.max(1, out.max_attachment_mb));
   out.max_recipients = Math.min(200, Math.max(1, out.max_recipients));
-  out.default_storage_quota_mb = Math.min(1048576, Math.max(64, out.default_storage_quota_mb));
-  out.default_daily_send_limit = Math.min(100000, Math.max(1, out.default_daily_send_limit));
+  out.default_storage_quota_mb = Math.min(1048576, Math.max(0, out.default_storage_quota_mb));
+  out.default_daily_send_limit = Math.min(100000, Math.max(0, out.default_daily_send_limit));
   out.session_ttl_hours = Math.min(2160, Math.max(1, out.session_ttl_hours));
   out.password_min_length = Math.min(128, Math.max(8, out.password_min_length));
   out.max_login_attempts = Math.min(100, Math.max(3, out.max_login_attempts));
   out.spam_threshold = Math.min(20, Math.max(1, out.spam_threshold));
-  if (!['capture', 'resend', 'postmark', 'smtp_bridge'].includes(out.email_provider)) out.email_provider = 'capture';
+  if (!['cloudflare', 'capture'].includes(out.email_provider)) out.email_provider = 'cloudflare';
   out.mx_host = (out.mx_host || 'mx.aeromail.app').slice(0, 255);
   out.spf_include = (out.spf_include || '_spf.aeromail.app').slice(0, 255);
   out.provider_from_name = (out.provider_from_name || 'AeroMail').slice(0, 80);

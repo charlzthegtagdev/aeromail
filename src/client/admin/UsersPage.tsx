@@ -47,8 +47,9 @@ import {
 } from './ui';
 
 const ALL_ROLES: RoleId[] = ['super_admin', 'admin', 'support_admin', 'domain_admin', 'read_only', 'user'];
-const DEFAULT_QUOTA_MB = 5120;
-const DEFAULT_DAILY_LIMIT = 200;
+// 0 means unlimited for both storage and daily sending.
+const DEFAULT_QUOTA_MB = 0;
+const DEFAULT_DAILY_LIMIT = 0;
 
 interface CreateForm {
   display_name: string;
@@ -194,12 +195,12 @@ export default function UsersPage() {
     }
     const quota = Number(createForm.storage_quota_mb);
     const limit = Number(createForm.daily_send_limit);
-    if (!Number.isFinite(quota) || quota < 64) {
-      setCreateError('Storage quota must be at least 64 MB.');
+    if (!Number.isFinite(quota) || quota < 0) {
+      setCreateError('Storage quota must be 0 (unlimited) or a positive number.');
       return;
     }
-    if (!Number.isFinite(limit) || limit < 1) {
-      setCreateError('Daily send limit must be at least 1.');
+    if (!Number.isFinite(limit) || limit < 0) {
+      setCreateError('Daily send limit must be 0 (unlimited) or a positive number.');
       return;
     }
     if (createForm.password && createForm.password.length < 8) {
@@ -275,12 +276,12 @@ export default function UsersPage() {
     }
     const quota = Number(editForm.storage_quota_mb);
     const limit = Number(editForm.daily_send_limit);
-    if (!Number.isFinite(quota) || quota < 64) {
-      setEditError('Storage quota must be at least 64 MB.');
+    if (!Number.isFinite(quota) || quota < 0) {
+      setEditError('Storage quota must be 0 (unlimited) or a positive number.');
       return;
     }
-    if (!Number.isFinite(limit) || limit < 1) {
-      setEditError('Daily send limit must be at least 1.');
+    if (!Number.isFinite(limit) || limit < 0) {
+      setEditError('Daily send limit must be 0 (unlimited) or a positive number.');
       return;
     }
 
@@ -594,18 +595,24 @@ export default function UsersPage() {
                           <td>
                             <div className="admin-storage-cell">
                               <span>
-                                {formatBytes(used)} <span className="muted">/ {formatInt(row.storage_quota_mb)} MB</span>
+                                {formatBytes(used)}{' '}
+                                <span className="muted">
+                                  / {row.storage_quota_mb > 0 ? `${formatInt(row.storage_quota_mb)} MB` : 'Unlimited'}
+                                </span>
                               </span>
-                              <div className="admin-progress" aria-hidden="true">
-                                <span
-                                  className={cx('admin-progress-fill', pct >= 90 && 'admin-progress-fill--danger', pct >= 75 && pct < 90 && 'admin-progress-fill--warn')}
-                                  style={{ width: `${Math.max(pct, used > 0 ? 3 : 0)}%` }}
-                                />
-                              </div>
+                              {row.storage_quota_mb > 0 && (
+                                <div className="admin-progress" aria-hidden="true">
+                                  <span
+                                    className={cx('admin-progress-fill', pct >= 90 && 'admin-progress-fill--danger', pct >= 75 && pct < 90 && 'admin-progress-fill--warn')}
+                                    style={{ width: `${Math.max(pct, used > 0 ? 3 : 0)}%` }}
+                                  />
+                                </div>
+                              )}
                             </div>
                           </td>
                           <td className="nowrap">
-                            <strong>{formatInt(row.sent_today)}</strong> <span className="muted">/ {formatInt(row.daily_send_limit)}</span>
+                            <strong>{formatInt(row.sent_today)}</strong>{' '}
+                            <span className="muted">/ {row.daily_send_limit > 0 ? formatInt(row.daily_send_limit) : 'Unlimited'}</span>
                           </td>
                           <td className="nowrap" title={row.last_login_at || undefined}>
                             {row.last_login_at ? formatRelative(row.last_login_at) : <span className="muted">Never</span>}
@@ -802,26 +809,26 @@ export default function UsersPage() {
               <input
                 className="input"
                 type="number"
-                min={64}
+                min={0}
                 step={64}
                 value={createForm.storage_quota_mb}
                 onChange={(e) => setCreateForm({ ...createForm, storage_quota_mb: e.target.value })}
                 required
               />
-              <span className="field-hint">Minimum 64 MB. Default 5,120 MB (5 GB).</span>
+              <span className="field-hint">Use 0 for unlimited storage.</span>
             </label>
             <label className="field">
               <span className="field-label">Daily sending limit</span>
               <input
                 className="input"
                 type="number"
-                min={1}
+                min={0}
                 step={1}
                 value={createForm.daily_send_limit}
                 onChange={(e) => setCreateForm({ ...createForm, daily_send_limit: e.target.value })}
                 required
               />
-              <span className="field-hint">Maximum outbound messages per day for this account.</span>
+              <span className="field-hint">Maximum outbound messages per day for this account. Use 0 for unlimited.</span>
             </label>
           </form>
         )}
@@ -956,24 +963,26 @@ export default function UsersPage() {
               <input
                 className="input"
                 type="number"
-                min={64}
+                min={0}
                 step={64}
                 value={editForm.storage_quota_mb}
                 onChange={(e) => setEditForm({ ...editForm, storage_quota_mb: e.target.value })}
                 required
               />
+              <span className="field-hint">Use 0 for unlimited storage.</span>
             </label>
             <label className="field">
               <span className="field-label">Daily sending limit</span>
               <input
                 className="input"
                 type="number"
-                min={1}
+                min={0}
                 step={1}
                 value={editForm.daily_send_limit}
                 onChange={(e) => setEditForm({ ...editForm, daily_send_limit: e.target.value })}
                 required
               />
+              <span className="field-hint">Use 0 for unlimited sending.</span>
             </label>
             {isGlobalManager && editForm.role_id === 'domain_admin' && (
               <fieldset className="field admin-form-span-2 admin-fieldset">

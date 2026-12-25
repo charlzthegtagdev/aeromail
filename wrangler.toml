@@ -15,18 +15,17 @@ APP_NAME = "AeroMail"
 APP_URL = "http://localhost:8787"
 MAIL_HOSTNAME = "mx.aeromail.app"
 DEMO_MODE = "true"
+# Local demo sandbox. In production set DEMO_MODE = "false" and EMAIL_PROVIDER = "cloudflare".
 EMAIL_PROVIDER = "capture"
 SPF_INCLUDE = "_spf.aeromail.app"
+# Name of this Worker script. Used for the Cloudflare Email Routing catch-all rule.
+WORKER_NAME = "aeromail"
 
 [[d1_databases]]
 binding = "DB"
 database_name = "aeromail-db"
 database_id = "00000000-0000-0000-0000-000000000000"
 migrations_dir = "migrations"
-
-[[r2_buckets]]
-binding = "BUCKET"
-bucket_name = "aeromail-attachments"
 
 [[kv_namespaces]]
 binding = "KV"

@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from 'react';
+import { Link } from 'react-router-dom';
 import {
   CircleAlert,
   Cloud,
@@ -39,10 +40,8 @@ import {
 } from './ui';
 
 const PROVIDER_LABELS: Record<string, string> = {
+  cloudflare: 'Cloudflare Email Service',
   capture: 'Sandbox capture',
-  resend: 'Resend',
-  postmark: 'Postmark',
-  smtp_bridge: 'SMTP relay bridge',
 };
 
 const REGISTRATION_ROLES: { id: RoleId; label: string }[] = [
@@ -233,7 +232,7 @@ export default function AdminSettingsPage() {
     }
   };
 
-  const selectedProviderName = form?.email_provider || 'capture';
+  const selectedProviderName = form?.email_provider || 'cloudflare';
   const selectedProvider = data?.providers.find((p) => p.name === selectedProviderName);
   const runtime = data?.runtime;
 
@@ -241,7 +240,7 @@ export default function AdminSettingsPage() {
     <div className="admin-page">
       <PageHeader
         title="System settings"
-        subtitle="Branding, registration, limits, security policies, maintenance mode, and email provider configuration."
+        subtitle="Branding, registration, limits, security policies, maintenance mode, and Cloudflare email delivery."
         actions={
           <>
             <button
@@ -279,8 +278,9 @@ export default function AdminSettingsPage() {
       )}
       {editable && (
         <InlineNotice tone="info">
-          Changes apply to the platform immediately after saving. Provider API keys, SMTP secrets, Turnstile keys, and
-          encryption keys are stored only as Worker secrets — they are never saved in the database or shown in the browser.
+          Changes apply to the platform immediately after saving. Turnstile keys, Access settings, scanner keys, and
+          encryption keys are stored only as Worker secrets. The Cloudflare API token is stored encrypted in the database
+          and is never shown again.
         </InlineNotice>
       )}
 
@@ -492,22 +492,22 @@ export default function AdminSettingsPage() {
                     disabled={!editable}
                   />
                 </Field>
-                <Field label="Default storage quota (MB)" hint="Applied to new users. Existing users keep their own quota.">
+                <Field label="Default storage quota (MB)" hint="Applied to new users. Use 0 for unlimited storage. Existing users keep their own quota.">
                   <input
                     className="input"
                     type="number"
-                    min={64}
+                    min={0}
                     step={64}
                     value={form.default_storage_quota_mb}
                     onChange={(e) => updateNumber('default_storage_quota_mb', e.target.value)}
                     disabled={!editable}
                   />
                 </Field>
-                <Field label="Default daily send limit" hint="Maximum outbound messages per user per day.">
+                <Field label="Default daily send limit" hint="Maximum outbound messages per user per day. Use 0 for unlimited.">
                   <input
                     className="input"
                     type="number"
-                    min={1}
+                    min={0}
                     step={1}
                     value={form.default_daily_send_limit}
                     onChange={(e) => updateNumber('default_daily_send_limit', e.target.value)}
@@ -651,7 +651,6 @@ export default function AdminSettingsPage() {
                     (
                       [
                         ['D1 database', runtime.bindings.d1, <Database size={14} key="d1" />],
-                        ['R2 bucket', runtime.bindings.r2, <HardDrive size={14} key="r2" />],
                         ['KV namespace', runtime.bindings.kv, <Server size={14} key="kv" />],
                         ['Durable Objects', runtime.bindings.durable_objects, <Cloud size={14} key="do" />],
                         ['Queues', runtime.bindings.queues, <Mail size={14} key="q" />],
@@ -666,8 +665,9 @@ export default function AdminSettingsPage() {
                 </div>
                 {runtime?.demo_mode && (
                   <InlineNotice tone="warn">
-                    Demo mode is enabled. Seeded demo accounts exist and external mail delivery uses the sandbox capture
-                    transport unless a configured provider is selected. Set <code>DEMO_MODE=false</code> in production.
+                    Demo mode is enabled. Seeded demo accounts exist. External mail is recorded locally while the active
+                    provider is the sandbox capture transport. Connect a Cloudflare API token to send real mail. Set{' '}
+                    <code>DEMO_MODE=false</code> in production.
                   </InlineNotice>
                 )}
               </div>
@@ -677,14 +677,14 @@ export default function AdminSettingsPage() {
             <SettingCard
               id="settings-provider"
               title="Email provider & delivery"
-              description="Choose how outbound mail leaves Cloudflare Workers. The transport layer is separate from the mail API."
+              description="Choose how outbound mail leaves Cloudflare Workers. Cloudflare Email Service uses the API token from the Cloudflare page."
               icon={<Mail size={19} />}
               wide
               aside={
                 selectedProvider ? (
                   <StatusBadge
                     status={selectedProvider.configured ? 'operational' : 'degraded'}
-                    label={selectedProvider.configured ? 'Provider ready' : 'Needs secrets'}
+                    label={selectedProvider.configured ? 'Provider ready' : 'Not configured'}
                   />
                 ) : undefined
               }
@@ -698,10 +698,8 @@ export default function AdminSettingsPage() {
                       onChange={(e) => update('email_provider', e.target.value as SystemSettings['email_provider'])}
                       disabled={!editable}
                     >
+                      <option value="cloudflare">Cloudflare Email Service (connected API token)</option>
                       <option value="capture">Sandbox capture (demo / testing)</option>
-                      <option value="resend">Resend (HTTPS API)</option>
-                      <option value="postmark">Postmark (HTTPS API)</option>
-                      <option value="smtp_bridge">SMTP relay bridge (HTTPS → SMTP)</option>
                     </select>
                   </Field>
                   <Field label="Default sender name">
@@ -723,7 +721,7 @@ export default function AdminSettingsPage() {
                       spellCheck={false}
                     />
                   </Field>
-                  <Field label="Inbound MX host" hint="Hostname that MX records point to (e.g. mx.example.com).">
+                  <Field label="Inbound MX host" hint="Hostname for manually added domains. Cloudflare-managed domains use Cloudflare Email Routing.">
                     <input
                       className="input"
                       value={form.mx_host}
@@ -734,7 +732,7 @@ export default function AdminSettingsPage() {
                   </Field>
                   <Field
                     label="SPF include"
-                    hint="Domain included in SPF records, e.g. _spf.example.com. Cloudflare Workers cannot open raw SMTP sockets; use an HTTP provider or an HTTPS-to-SMTP bridge."
+                    hint="Default SPF include for manually added domains. Cloudflare-managed domains use _spf.mx.cloudflare.net."
                     wide
                   >
                     <input
@@ -755,9 +753,9 @@ export default function AdminSettingsPage() {
                   </InlineNotice>
                 ) : selectedProvider && !selectedProvider.configured ? (
                   <InlineNotice tone="warn">
-                    <strong>{PROVIDER_LABELS[selectedProviderName] || selectedProviderName} is selected but not configured.</strong>{' '}
-                    Add the Worker secrets listed below with <code>wrangler secret put</code>. Until then, external deliveries
-                    cannot be sent.
+                    <strong>Cloudflare Email Service is selected but not connected.</strong> A Super Administrator must
+                    connect a Cloudflare API token on the <Link to="/admin/cloudflare">Cloudflare page</Link>. Until then,
+                    external deliveries cannot be sent.
                   </InlineNotice>
                 ) : (
                   <InlineNotice tone="success">
@@ -807,8 +805,9 @@ export default function AdminSettingsPage() {
                   })}
                 </div>
                 <div className="field-hint">
-                  <Lock size={13} aria-hidden="true" /> API keys and relay secrets are read from Worker environment secrets
-                  at request time. They are never stored in D1, returned by the API, or rendered on this page.
+                  <Lock size={13} aria-hidden="true" /> The Cloudflare API token is stored encrypted in D1 from the
+                  Cloudflare page. It is never returned by the API or rendered on this page. Domains set up through
+                  Cloudflare use Cloudflare Email Routing and Cloudflare Email Sending records.
                 </div>
               </div>
             </SettingCard>

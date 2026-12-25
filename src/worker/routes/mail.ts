@@ -7,11 +7,12 @@ import { newId, nowIso } from '../lib/crypto';
 import { clampInt, fail, parseBody } from '../lib/http';
 import { loadSettings } from '../lib/settings';
 import { sanitizeRichHtml } from '../lib/sanitize';
+import { getBlob, putBlob } from '../lib/storage';
 import { notifyUser } from '../durable/MailboxRoom';
 import { getMailCounts, getThreadDetail, listThreads } from '../mail/listing';
 import {
-  cleanupUnreferencedR2Keys,
-  collectR2KeysForEmails,
+  cleanupUnreferencedStorageKeys,
+  collectStorageKeysForEmails,
   createThread,
   deleteEmailsPermanently,
   normalizeMessageId,
@@ -756,9 +757,9 @@ mailRoutes.delete('/mail/drafts/:id', async (c) => {
     .bind(id, user.id)
     .first<{ id: string; thread_id: string }>();
   if (!existing) fail(404, 'Draft not found.', 'draft_not_found');
-  const keys = await collectR2KeysForEmails(c.env, [id]);
+  const keys = await collectStorageKeysForEmails(c.env, [id]);
   await c.env.DB.prepare(`DELETE FROM emails WHERE id = ? AND user_id = ?`).bind(id, user.id).run();
-  await cleanupUnreferencedR2Keys(c.env, keys);
+  await cleanupUnreferencedStorageKeys(c.env, keys);
   await refreshThread(c.env, existing.thread_id);
   await notifyUser(c.env, user.id, { type: 'mail:updated', folder: 'drafts' });
   return c.json({ ok: true });
@@ -892,12 +893,12 @@ mailRoutes.post('/mail/attachments', async (c) => {
 
   const id = newId('att');
   const key = `attachments/${user.id}/${id}`;
-  await c.env.BUCKET.put(key, bytes, { httpMetadata: { contentType } });
+  await putBlob(c.env, key, bytes, { contentType });
   const contentId = inline ? `${newId('img')}@aeromail.local` : null;
   const now = nowIso();
   const scanStatus = c.env.MALWARE_SCAN_URL ? 'clean' : 'not_scanned';
   await c.env.DB.prepare(
-    `INSERT INTO attachments (id, email_id, uploader_id, r2_key, filename, content_type, size_bytes, is_inline, content_id, scan_status, created_at)
+    `INSERT INTO attachments (id, email_id, uploader_id, storage_key, filename, content_type, size_bytes, is_inline, content_id, scan_status, created_at)
      VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   )
     .bind(id, user.id, key, filename, contentType, bytes.byteLength, inline ? 1 : 0, contentId, scanStatus, now)
@@ -925,20 +926,20 @@ mailRoutes.get('/attachments/:id', async (c) => {
   const user = c.get('user');
   const id = c.req.param('id');
   const row = await c.env.DB.prepare(
-    `SELECT a.id, a.email_id, a.uploader_id, a.r2_key, a.filename, a.content_type, a.size_bytes, a.is_inline, a.content_id, a.scan_status, e.user_id AS email_owner
+    `SELECT a.id, a.email_id, a.uploader_id, a.storage_key, a.filename, a.content_type, a.size_bytes, a.is_inline, a.content_id, a.scan_status, e.user_id AS email_owner
      FROM attachments a LEFT JOIN emails e ON e.id = a.email_id WHERE a.id = ?`,
   )
     .bind(id)
     .first<{
-      id: string; email_id: string | null; uploader_id: string; r2_key: string; filename: string; content_type: string; size_bytes: number;
+      id: string; email_id: string | null; uploader_id: string; storage_key: string; filename: string; content_type: string; size_bytes: number;
       is_inline: number; content_id: string | null; scan_status: string; email_owner: string | null;
     }>();
   if (!row) fail(404, 'Attachment not found.', 'not_found');
   if (row.uploader_id !== user.id && row.email_owner !== user.id) {
     fail(404, 'Attachment not found.', 'not_found');
   }
-  const object = await c.env.BUCKET.get(row.r2_key);
-  if (!object) fail(404, 'Attachment file is no longer available.', 'not_found');
+  const blob = await getBlob(c.env, row.storage_key);
+  if (!blob) fail(404, 'Attachment file is no longer available.', 'not_found');
 
   const safeInline = Boolean(row.is_inline) && INLINE_IMAGE_MIME.has(row.content_type) && c.req.query('download') !== '1';
   const headers = new Headers();
@@ -947,8 +948,8 @@ mailRoutes.get('/attachments/:id', async (c) => {
   headers.set('X-Content-Type-Options', 'nosniff');
   headers.set('Content-Security-Policy', "default-src 'none'; sandbox");
   headers.set('Cache-Control', 'private, max-age=3600');
-  if (row.size_bytes) headers.set('Content-Length', String(row.size_bytes));
-  return new Response(object.body as ReadableStream, { status: 200, headers });
+  headers.set('Content-Length', String(blob.data.byteLength));
+  return new Response(blob.data as unknown as BodyInit, { status: 200, headers });
 });
 
 // Re-export a helper used by the queue/scheduler for admin-triggered dispatches.

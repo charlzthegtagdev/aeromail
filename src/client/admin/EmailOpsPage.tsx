@@ -92,6 +92,8 @@ function providerLabel(provider: string | null | undefined): string {
   switch ((provider || '').toLowerCase()) {
     case 'capture':
       return 'Sandbox capture';
+    case 'cloudflare':
+      return 'Cloudflare Email Service';
     case 'resend':
       return 'Resend';
     case 'postmark':

@@ -338,14 +338,14 @@ export const NEWS_FEED: NewsItem[] = [
     id: 'n3',
     title: 'DKIM, SPF, and DMARC checks',
     date: '2026-12-18',
-    body: 'Add a domain, publish the generated DNS records, and verify authentication from the Domains page.',
+    body: 'Connect a Cloudflare API token and AeroMail sets MX, SPF, DKIM, DMARC, Email Routing, and Email Sending for each domain.',
     tag: 'Deliverability',
   },
   {
     id: 'n4',
-    title: 'Work offline with local Cloudflare bindings',
+    title: 'Free on Cloudflare',
     date: '2026-12-18',
-    body: 'D1, R2, KV, Durable Objects, and Queues run locally with Wrangler for development and testing.',
+    body: 'Attachments, avatars, and inbound mail are stored in D1. No R2 bucket is needed, and mailboxes and domains are unlimited.',
     tag: 'Platform',
   },
 ];
@@ -613,6 +613,74 @@ export interface AdminDomainRow {
   dkim_public_key: string | null;
   dns_checks: Record<string, { status: 'pass' | 'fail' | 'pending'; found?: string; detail?: string }>;
   dns_records: DnsRecord[];
+  cloudflare: CloudflareDomainInfo | null;
+}
+
+export interface CloudflareDomainInfo {
+  zone_id: string | null;
+  account_id: string | null;
+  routing_enabled: boolean;
+  catch_all_worker: boolean;
+  sending_enabled: boolean;
+  return_path: string | null;
+  last_setup_at: string | null;
+  last_error: string | null;
+}
+
+export interface CloudflareZoneInfo {
+  id: string;
+  name: string;
+  status: string;
+  account_id: string;
+  account_name: string;
+}
+
+export interface CloudflareStep {
+  key: string;
+  label: string;
+  ok: boolean;
+  detail: string;
+}
+
+export interface CloudflareDomainStatus {
+  id: string;
+  name: string;
+  status: 'pending' | 'verified' | 'failed' | 'disabled';
+  cf_zone_id: string | null;
+  cf_account_id: string | null;
+  cf_routing_enabled: boolean;
+  cf_catch_all_worker: boolean;
+  cf_sending_enabled: boolean;
+  cf_return_path: string | null;
+  cf_last_setup_at: string | null;
+  cf_last_error: string | null;
+  dns_checks: Record<string, { status: 'pass' | 'fail' | 'pending'; found?: string; detail?: string }>;
+  mailbox_count: number;
+}
+
+export interface CloudflareStatusResponse {
+  configured: boolean;
+  token_hint: string;
+  account_id: string | null;
+  account_name: string | null;
+  worker_name: string;
+  worker_default: string;
+  token_status: string;
+  connected_at: string | null;
+  connected_by: string | null;
+  last_checked_at: string | null;
+  last_error: string | null;
+  zones: CloudflareZoneInfo[];
+  zones_error: string | null;
+  domains: CloudflareDomainStatus[];
+}
+
+export interface CloudflareDomainSetupResponse {
+  domain: AdminDomainRow;
+  created?: boolean;
+  steps: CloudflareStep[];
+  verified: boolean;
+  worker_name: string;
 }
 
 export interface AdminEmailLogRow {
@@ -753,7 +821,7 @@ export interface AdminSettingsResponse {
     malware_scan_configured: boolean;
     cloudflare_access_configured: boolean;
     queue_name: string;
-    bindings: { d1: boolean; r2: boolean; kv: boolean; durable_objects: boolean; queues: boolean };
+    bindings: { d1: boolean; kv: boolean; durable_objects: boolean; queues: boolean };
   };
 }
 
@@ -775,7 +843,7 @@ export interface SystemSettings {
   password_min_length: number;
   max_login_attempts: number;
   turnstile_enabled: boolean;
-  email_provider: 'capture' | 'resend' | 'postmark' | 'smtp_bridge';
+  email_provider: 'cloudflare' | 'capture';
   provider_from_name: string;
   mx_host: string;
   spf_include: string;

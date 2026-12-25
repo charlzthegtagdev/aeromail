@@ -38,6 +38,7 @@ import {
 import { fail, getClientIp, parseBody, safeJsonParse, writeAudit } from '../lib/http';
 import { loadSettings, normalizePreferences } from '../lib/settings';
 import { sanitizeRichHtml } from '../lib/sanitize';
+import { deleteBlob, getBlob, putBlob } from '../lib/storage';
 
 export const accountRoutes = new Hono<AppEnv>();
 
@@ -231,17 +232,15 @@ async function storeAvatar(c: Context<AppEnv>, bytes: Uint8Array, contentType: s
   const safeType = ALLOWED_AVATAR_TYPES.has(contentType) && contentType === detected ? contentType : detected;
   const newKey = `avatars/${user.id}/${newId('av')}`;
   const oldRow = await c.env.DB.prepare(`SELECT avatar_key FROM users WHERE id = ?`).bind(user.id).first<{ avatar_key: string | null }>();
-  await c.env.BUCKET.put(newKey, bytes as unknown as ArrayBuffer | ArrayBufferView, {
-    httpMetadata: { contentType: safeType, cacheControl: 'private, max-age=300' },
-  });
+  await putBlob(c.env, newKey, bytes, { contentType: safeType });
   try {
     await c.env.DB.prepare(`UPDATE users SET avatar_key = ?, updated_at = ? WHERE id = ?`).bind(newKey, nowIso(), user.id).run();
   } catch (err) {
-    await c.env.BUCKET.delete(newKey).catch(() => undefined);
+    await deleteBlob(c.env, newKey).catch(() => undefined);
     throw err;
   }
   if (oldRow?.avatar_key && oldRow.avatar_key !== newKey) {
-    await c.env.BUCKET.delete(oldRow.avatar_key).catch(() => undefined);
+    await deleteBlob(c.env, oldRow.avatar_key).catch(() => undefined);
   }
   const fresh = await buildAuthUser(c.env, user.id);
   if (!fresh) fail(404, 'Account not found.', 'not_found');
@@ -292,7 +291,7 @@ accountRoutes.delete('/me/avatar', async (c) => {
   const user = c.get('user');
   const row = await c.env.DB.prepare(`SELECT avatar_key FROM users WHERE id = ?`).bind(user.id).first<{ avatar_key: string | null }>();
   if (row?.avatar_key) {
-    await c.env.BUCKET.delete(row.avatar_key).catch((err) => console.error('avatar delete failed', err));
+    await deleteBlob(c.env, row.avatar_key).catch((err) => console.error('avatar delete failed', err));
   }
   await c.env.DB.prepare(`UPDATE users SET avatar_key = NULL, updated_at = ? WHERE id = ?`).bind(nowIso(), user.id).run();
   const fresh = await buildAuthUser(c.env, user.id);
@@ -2054,13 +2053,12 @@ accountRoutes.get('/media/avatar/:userId', async (c) => {
   const userId = c.req.param('userId');
   const row = await c.env.DB.prepare(`SELECT avatar_key FROM users WHERE id = ?`).bind(userId).first<{ avatar_key: string | null }>();
   if (!row?.avatar_key) fail(404, 'Avatar not found.', 'not_found');
-  const object = await c.env.BUCKET.get(row.avatar_key);
-  if (!object) fail(404, 'Avatar not found.', 'not_found');
-  const contentType = object.httpMetadata?.contentType || 'application/octet-stream';
+  const blob = await getBlob(c.env, row.avatar_key);
+  if (!blob) fail(404, 'Avatar not found.', 'not_found');
   const headers = new Headers();
-  headers.set('Content-Type', contentType);
+  headers.set('Content-Type', blob.contentType || 'application/octet-stream');
   headers.set('Cache-Control', 'private, max-age=300');
   headers.set('X-Content-Type-Options', 'nosniff');
-  if (object.httpEtag) headers.set('ETag', object.httpEtag);
-  return new Response(object.body as ReadableStream, { status: 200, headers });
+  headers.set('Content-Length', String(blob.data.byteLength));
+  return new Response(blob.data as unknown as BodyInit, { status: 200, headers });
 });
